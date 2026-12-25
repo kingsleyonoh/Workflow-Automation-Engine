@@ -73,14 +73,25 @@ async def receive_webhook(
     """
     # Check payload size
     content_length = request.headers.get("content-length")
-    if content_length and int(content_length) > settings.max_payload_size:
-        return JSONResponse(
-            status_code=413,
-            content=create_error_response(
-                code="PAYLOAD_TOO_LARGE",
-                message="Request payload exceeds maximum allowed size.",
-            ),
-        )
+    if content_length:
+        try:
+            parsed_length = int(content_length)
+        except ValueError:
+            return JSONResponse(
+                status_code=400,
+                content=create_error_response(
+                    code="INVALID_CONTENT_LENGTH",
+                    message="Invalid Content-Length header.",
+                ),
+            )
+        if parsed_length > settings.max_payload_size:
+            return JSONResponse(
+                status_code=413,
+                content=create_error_response(
+                    code="PAYLOAD_TOO_LARGE",
+                    message="Request payload exceeds maximum allowed size.",
+                ),
+            )
 
     # Read raw body for HMAC validation
     body = await request.body()

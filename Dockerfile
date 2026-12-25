@@ -10,11 +10,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # Copy pinned lockfile first for reproducible builds and layer caching
 COPY requirements.lock pyproject.toml ./
-RUN pip install --no-cache-dir --prefix=/install -r requirements.lock && \
-    pip install --no-cache-dir --prefix=/install --no-deps .
+RUN pip install --no-cache-dir --prefix=/install -r requirements.lock
 
-# Copy source
+# Copy source and install package metadata + src into /install
 COPY . .
+RUN pip install --no-cache-dir --prefix=/install --no-deps .
 
 # --- Stage 2: Production ---
 FROM python:3.12-slim AS production

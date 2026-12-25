@@ -39,9 +39,13 @@ def evaluate_expression(template: str, context: dict[str, Any]) -> str:
     if not template:
         return ""
 
+    # Strip internal runtime keys (e.g. _session, _depth, _tenant_id) so user
+    # templates can never read SQLAlchemy sessions or internal control metadata.
+    safe_context = {k: v for k, v in context.items() if not k.startswith("_")}
+
     try:
         compiled = _env.from_string(template)
-        return compiled.render(**context)
+        return compiled.render(**safe_context)
     except TemplateSyntaxError as exc:
         logger.warning(
             "expression_syntax_error",

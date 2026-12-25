@@ -53,6 +53,7 @@ docs/*prd*.md
 
 # YOLO Mode workspace (runtime state, not committed)
 .yolo/
+.pi/
 
 # Multi-agent platform context (auto-generated, not committed)
 CLAUDE.md

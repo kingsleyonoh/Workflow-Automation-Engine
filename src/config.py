@@ -22,8 +22,8 @@ class Settings(BaseSettings):
     env: str = "development"
     log_level: str = "info"
 
-    # Tenant Management
-    self_registration_enabled: bool = True
+    # Tenant Management (fail closed by default)
+    self_registration_enabled: bool = False
     default_tenant_name: str = "Default"
 
     # Database

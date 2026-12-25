@@ -16,14 +16,22 @@ from src.tenants.service import validate_api_key
 
 logger = get_logger(__name__)
 
-# Paths that do not require authentication
+# Exact paths that do not require authentication
+PUBLIC_EXACT_PATHS = frozenset(
+    {
+        "/api/health",
+        "/api/tenants/register",
+        "/docs",
+        "/openapi.json",
+        "/redoc",
+    }
+)
+
+# Path prefixes that do not require authentication
 PUBLIC_PATH_PREFIXES = (
-    "/api/health",
     "/webhooks/",
-    "/api/tenants/register",
-    "/docs",
-    "/openapi.json",
-    "/redoc",
+    "/docs/",
+    "/redoc/",
 )
 
 
@@ -100,4 +108,6 @@ class AuthMiddleware(BaseHTTPMiddleware):
         Returns:
             True if the path is public and does not require auth.
         """
-        return any(path.startswith(prefix) for prefix in PUBLIC_PATH_PREFIXES)
+        return path in PUBLIC_EXACT_PATHS or any(
+            path.startswith(prefix) for prefix in PUBLIC_PATH_PREFIXES
+        )

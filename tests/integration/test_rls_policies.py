@@ -5,14 +5,31 @@ app.current_tenant_id restricts row visibility per tenant.
 Runs against the real local PostgreSQL test database.
 """
 
+import os
 import uuid
+from urllib.parse import urlparse, urlunparse
 
 import asyncpg
 import pytest
 
 pytestmark = pytest.mark.integration
 
-RAW_TEST_DB_URL = "postgresql://postgres:devpass@localhost:5435/workflows_test"
+RAW_TEST_DB_URL = os.getenv(
+    "TEST_DATABASE_URL",
+    "postgresql+asyncpg://postgres:devpass@localhost:5435/workflows_test",
+).replace("postgresql+asyncpg://", "postgresql://")
+
+
+def _app_user_url(password: str | None = None) -> str:
+    parsed = urlparse(RAW_TEST_DB_URL)
+    host_port = parsed.hostname or "localhost"
+    if parsed.port:
+        host_port = f"{host_port}:{parsed.port}"
+    pw = password if password is not None else (parsed.password or "")
+    netloc = f"app_user:{pw}@{host_port}" if pw else f"app_user@{host_port}"
+    return urlunparse(
+        (parsed.scheme, netloc, parsed.path, parsed.params, parsed.query, parsed.fragment)
+    )
 
 
 async def _create_tenant(conn, name: str = "Test Tenant") -> uuid.UUID:
@@ -203,7 +220,7 @@ class TestRLSTenantIsolation:
             await conn.execute("GRANT ALL ON ALL TABLES IN SCHEMA public TO app_user")
 
         # Connect as app_user to test RLS
-        app_url = RAW_TEST_DB_URL.replace("postgres:", "app_user:")
+        app_url = _app_user_url()
         try:
             app_conn = await asyncpg.connect(app_url)
         except asyncpg.InvalidPasswordError:
@@ -212,10 +229,7 @@ class TestRLSTenantIsolation:
                 await conn.execute(
                     "ALTER ROLE app_user WITH PASSWORD 'app_user_pass' LOGIN"
                 )
-            app_url = (
-                "postgresql://app_user:app_user_pass@localhost:5435/workflows_test"
-            )
-            app_conn = await asyncpg.connect(app_url)
+            app_conn = await asyncpg.connect(_app_user_url("app_user_pass"))
 
         try:
             # Set tenant context to Tenant A
@@ -242,7 +256,7 @@ class TestRLSTenantIsolation:
             )
             await conn.execute("GRANT ALL ON ALL TABLES IN SCHEMA public TO app_user")
 
-        app_url = RAW_TEST_DB_URL.replace("postgres:", "app_user:")
+        app_url = _app_user_url()
         try:
             app_conn = await asyncpg.connect(app_url)
         except asyncpg.InvalidPasswordError:
@@ -250,10 +264,7 @@ class TestRLSTenantIsolation:
                 await conn.execute(
                     "ALTER ROLE app_user WITH PASSWORD 'app_user_pass' LOGIN"
                 )
-            app_url = (
-                "postgresql://app_user:app_user_pass@localhost:5435/workflows_test"
-            )
-            app_conn = await asyncpg.connect(app_url)
+            app_conn = await asyncpg.connect(_app_user_url("app_user_pass"))
 
         try:
             await app_conn.execute(f"SET app.current_tenant_id = '{tenant_a}'")
@@ -281,7 +292,7 @@ class TestRLSTenantIsolation:
             )
             await conn.execute("GRANT ALL ON ALL TABLES IN SCHEMA public TO app_user")
 
-        app_url = RAW_TEST_DB_URL.replace("postgres:", "app_user:")
+        app_url = _app_user_url()
         try:
             app_conn = await asyncpg.connect(app_url)
         except asyncpg.InvalidPasswordError:
@@ -289,10 +300,7 @@ class TestRLSTenantIsolation:
                 await conn.execute(
                     "ALTER ROLE app_user WITH PASSWORD 'app_user_pass' LOGIN"
                 )
-            app_url = (
-                "postgresql://app_user:app_user_pass@localhost:5435/workflows_test"
-            )
-            app_conn = await asyncpg.connect(app_url)
+            app_conn = await asyncpg.connect(_app_user_url("app_user_pass"))
 
         try:
             await app_conn.execute(f"SET app.current_tenant_id = '{tenant_a}'")

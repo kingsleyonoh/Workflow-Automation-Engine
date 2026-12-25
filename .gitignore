@@ -39,10 +39,8 @@ htmlcov/
 *.log
 
 # AI Workflow System (proprietary)
-.agent/workflows/
-.agent/guides/
-.agent/agents/
-.agent/.last-sync
+.agent/
+mcp.json
 
 # Internal project planning
 docs/progress.md

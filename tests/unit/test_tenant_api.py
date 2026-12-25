@@ -55,14 +55,16 @@ class TestRegisterTenantEndpoint:
     """Tests for POST /api/tenants/register."""
 
     async def test_register_happy_path(self, patched_app, test_session_factory):
-        """POST /api/tenants/register with valid name returns 201 with tenant data."""
-        async with AsyncClient(
-            transport=ASGITransport(app=patched_app), base_url="http://test"
-        ) as client:
-            resp = await client.post(
-                "/api/tenants/register",
-                json={"name": "Test Corp"},
-            )
+        """POST /api/tenants/register with valid name returns 201 when enabled."""
+        with patch("src.api.tenants.settings") as mock_settings:
+            mock_settings.self_registration_enabled = True
+            async with AsyncClient(
+                transport=ASGITransport(app=patched_app), base_url="http://test"
+            ) as client:
+                resp = await client.post(
+                    "/api/tenants/register",
+                    json={"name": "Test Corp"},
+                )
 
         assert resp.status_code == 201
         body = resp.json()

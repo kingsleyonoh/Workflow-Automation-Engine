@@ -1,5 +1,7 @@
 """DB-backed regression test for HTTP retry exhaustion."""
 
+from unittest.mock import patch
+
 import pytest
 import respx
 from httpx import Response
@@ -9,6 +11,18 @@ from src.db.models import StepExecution, Tenant, Workflow
 from src.engine.orchestrator import start_execution
 
 pytestmark = pytest.mark.integration
+
+
+@pytest.fixture(autouse=True)
+def mock_public_dns():
+    """Resolve synthetic api.external.test hostname to a public IP for respx tests."""
+    async def _fake_resolve(hostname: str) -> list[str]:
+        if hostname == "api.external.test":
+            return ["93.184.216.34"]
+        raise OSError(f"Unexpected hostname: {hostname}")
+
+    with patch("src.lib.ssrf.resolve_host_ips", side_effect=_fake_resolve):
+        yield
 
 MAX_ATTEMPTS = 3
 PROTECTED_URL = "https://api.external.test/protected"

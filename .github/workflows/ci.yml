@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: devpass
+          POSTGRES_DB: workflows_test
+        ports:
+          - 5435:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6380:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    env:
+      ENV: testing
+      DATABASE_URL: postgresql+asyncpg://postgres:devpass@localhost:5435/workflows_test
+      TEST_DATABASE_URL: postgresql+asyncpg://postgres:devpass@localhost:5435/workflows_test
+      REDIS_URL: redis://localhost:6380
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.lock
+
+      - name: Install pinned dependencies and test tools
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.lock
+          pip install --no-deps -e .
+          pip install "pytest>=8.0" "pytest-asyncio>=0.24" "respx>=0.21" "python-dotenv>=1.0"
+
+      - name: Bytecode syntax check (py_compile)
+        run: python -m compileall -q src tests
+
+      - name: Run unit tests
+        run: pytest tests/unit -q
+
+      - name: Run integration tests
+        run: pytest tests/integration -q

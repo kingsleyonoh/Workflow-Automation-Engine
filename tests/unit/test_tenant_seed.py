@@ -9,10 +9,12 @@ class TestSeedDefaultTenant:
     """Tests for seed_default_tenant function."""
 
     async def test_seed_creates_tenant_when_none_exist(self, db_session):
-        """Seed creates a default tenant when no tenants exist."""
+        """Seed creates a default tenant when enabled and no tenants exist."""
         from src.tenants.seed import seed_default_tenant
 
-        result = await seed_default_tenant(session=db_session)
+        result = await seed_default_tenant(
+            session=db_session, registration_enabled=True
+        )
         assert result is not None
         assert result.name == "Default"
         assert result.api_key.startswith("wae_live_")
@@ -25,7 +27,9 @@ class TestSeedDefaultTenant:
         # Create a tenant first
         await register_tenant(name="Existing", session=db_session)
 
-        result = await seed_default_tenant(session=db_session)
+        result = await seed_default_tenant(
+            session=db_session, registration_enabled=True
+        )
         assert result is None
 
     async def test_seed_uses_default_tenant_name(self, db_session):
@@ -33,7 +37,9 @@ class TestSeedDefaultTenant:
         from src.tenants.seed import seed_default_tenant
 
         result = await seed_default_tenant(
-            session=db_session, tenant_name="Custom Corp"
+            session=db_session,
+            tenant_name="Custom Corp",
+            registration_enabled=True,
         )
         assert result is not None
         assert result.name == "Custom Corp"
@@ -43,14 +49,19 @@ class TestSeedDefaultTenant:
         from src.tenants.models import TenantWithKey
         from src.tenants.seed import seed_default_tenant
 
-        result = await seed_default_tenant(session=db_session)
+        result = await seed_default_tenant(
+            session=db_session, registration_enabled=True
+        )
         assert result is not None
         assert isinstance(result, TenantWithKey)
         assert result.api_key.startswith("wae_live_")
 
     async def test_seed_disabled_when_registration_off(self, db_session):
-        """Seed returns None when self_registration is disabled."""
+        """Seed returns None when self_registration is disabled (including default)."""
         from src.tenants.seed import seed_default_tenant
+
+        result_default = await seed_default_tenant(session=db_session)
+        assert result_default is None
 
         result = await seed_default_tenant(
             session=db_session,

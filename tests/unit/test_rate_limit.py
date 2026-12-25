@@ -197,3 +197,37 @@ class TestRateLimitPerRoute:
             resp = await client.get("/api/health")
 
         assert int(resp.headers["X-RateLimit-Limit"]) == 100
+
+    async def test_bounded_bucket_keys_prevent_raw_path_flood(
+        self, patched_app, redis_client
+    ):
+        """Random paths share one bounded Redis bucket instead of creating unbounded keys."""
+        async with AsyncClient(
+            transport=ASGITransport(app=patched_app), base_url="http://test"
+        ) as client:
+            resp1 = await client.get("/api/workflows/uuid-1")
+            resp2 = await client.get("/api/workflows/uuid-2")
+            resp3 = await client.get("/api/workflows/uuid-3")
+
+        # Unauthenticated requests hit RateLimitMiddleware BEFORE AuthMiddleware,
+        # so 401 responses still carry decrementing X-RateLimit-Remaining headers.
+        assert resp1.status_code == 401
+        assert "X-RateLimit-Remaining" in resp1.headers
+        assert int(resp2.headers["X-RateLimit-Remaining"]) < int(
+            resp1.headers["X-RateLimit-Remaining"]
+        )
+        assert int(resp3.headers["X-RateLimit-Remaining"]) < int(
+            resp2.headers["X-RateLimit-Remaining"]
+        )
+
+        keys = await redis_client.keys("ratelimit:*")
+        assert len(keys) == 1
+        assert "uuid-1" not in keys[0]
+        assert "uuid-2" not in keys[0]
+
+    def test_workflow_execute_rule_not_shadowed(self):
+        """POST /api/workflows/{id}/execute matches 30/min, not 20/min create limit."""
+        from src.api.middleware.rate_limit import _get_rate_limit
+
+        assert _get_rate_limit("POST", "/api/workflows") == 20
+        assert _get_rate_limit("POST", "/api/workflows/123/execute") == 30

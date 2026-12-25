@@ -1,10 +1,13 @@
 """Health check endpoint with PostgreSQL, Redis, and arq worker status.
 
 Checks database connectivity via SELECT 1, Redis via PING, and arq
-worker count via Redis key scanning. Returns overall system status.
+worker presence via arq's O(1) health-check key (never KEYS *).
+Returns HTTP 200 when healthy and HTTP 503 when PostgreSQL or Redis
+is unavailable.
 """
 
 from fastapi import APIRouter
+from fastapi.responses import JSONResponse
 from sqlalchemy import text
 
 from src.db.postgres import async_session_factory
@@ -15,13 +18,11 @@ logger = get_logger(__name__)
 
 router = APIRouter(tags=["health"])
 
+ARQ_HEALTH_CHECK_KEY = "arq:queue:health-check"
+
 
 async def _check_postgres() -> bool:
-    """Check PostgreSQL connectivity with SELECT 1.
-
-    Returns:
-        True if PostgreSQL responds, False otherwise.
-    """
+    """Check PostgreSQL connectivity with SELECT 1."""
     try:
         async with async_session_factory() as session:
             await session.execute(text("SELECT 1"))
@@ -32,11 +33,7 @@ async def _check_postgres() -> bool:
 
 
 async def _check_redis() -> bool:
-    """Check Redis connectivity with PING.
-
-    Returns:
-        True if Redis responds, False otherwise.
-    """
+    """Check Redis connectivity with PING."""
     try:
         redis = get_redis()
         await redis.ping()
@@ -47,32 +44,18 @@ async def _check_redis() -> bool:
 
 
 async def _count_workers() -> int:
-    """Count active arq workers by scanning Redis keys.
-
-    arq workers register keys matching 'arq:worker:*' in Redis.
-
-    Returns:
-        Number of active arq workers, or 0 if check fails.
-    """
+    """Check active arq worker presence in O(1) via arq's health-check key."""
     try:
         redis = get_redis()
-        keys = await redis.keys("arq:worker:*")
-        return len(keys)
+        health_marker = await redis.get(ARQ_HEALTH_CHECK_KEY)
+        return 1 if health_marker else 0
     except Exception:
         logger.warning("health_worker_check_failed", exc_info=True)
         return 0
 
 
 def _compute_status(pg: bool, redis: bool) -> str:
-    """Compute overall system status from component checks.
-
-    Args:
-        pg: PostgreSQL connectivity status.
-        redis: Redis connectivity status.
-
-    Returns:
-        "ok" if all healthy, "degraded" if some down, "error" if all down.
-    """
+    """Compute overall system status from component checks."""
     if pg and redis:
         return "ok"
     if pg or redis:
@@ -81,14 +64,12 @@ def _compute_status(pg: bool, redis: bool) -> str:
 
 
 @router.get("/api/health")
-async def health_check() -> dict:
+async def health_check() -> JSONResponse:
     """Full health check with PostgreSQL, Redis, and worker status.
 
-    Returns overall system status and individual component health.
-    No authentication required. No rate limiting applied.
-
-    Returns:
-        Dictionary with status, pg, redis, and workers fields.
+    Returns HTTP 200 when both PostgreSQL and Redis are healthy, or
+    HTTP 503 when degraded or unavailable so orchestrators and proxies
+    detect outages accurately.
     """
     pg = await _check_postgres()
     redis_ok = await _check_redis()
@@ -104,9 +85,12 @@ async def health_check() -> dict:
             workers=workers,
         )
 
-    return {
-        "status": status,
-        "pg": pg,
-        "redis": redis_ok,
-        "workers": workers,
-    }
+    return JSONResponse(
+        status_code=200 if status == "ok" else 503,
+        content={
+            "status": status,
+            "pg": pg,
+            "redis": redis_ok,
+            "workers": workers,
+        },
+    )

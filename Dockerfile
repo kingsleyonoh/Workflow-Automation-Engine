@@ -8,9 +8,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     gcc libpq-dev && \
     rm -rf /var/lib/apt/lists/*
 
-# Copy dependency files first (cache layer)
-COPY pyproject.toml ./
-RUN pip install --no-cache-dir --prefix=/install .
+# Copy pinned lockfile first for reproducible builds and layer caching
+COPY requirements.lock pyproject.toml ./
+RUN pip install --no-cache-dir --prefix=/install -r requirements.lock && \
+    pip install --no-cache-dir --prefix=/install --no-deps .
 
 # Copy source
 COPY . .
@@ -43,4 +44,4 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
 
 EXPOSE 8000
 
-CMD ["uvicorn", "src.main:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["uvicorn", "src.main:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers", "--forwarded-allow-ips", "*"]

@@ -113,10 +113,10 @@ class TestHealthEndpoint:
         assert resp.status_code != 401
 
     async def test_health_degraded_when_redis_down(self, test_session_factory):
-        """Returns degraded status when Redis is unreachable."""
+        """Returns HTTP 503 and degraded status when Redis is unreachable."""
         mock_redis = AsyncMock()
         mock_redis.ping = AsyncMock(side_effect=Exception("Connection refused"))
-        mock_redis.keys = AsyncMock(side_effect=Exception("Connection refused"))
+        mock_redis.get = AsyncMock(side_effect=Exception("Connection refused"))
         mock_redis.incr = AsyncMock(side_effect=Exception("Connection refused"))
 
         with (
@@ -140,6 +140,35 @@ class TestHealthEndpoint:
             ) as client:
                 resp = await client.get("/api/health")
 
+        assert resp.status_code == 503
         body = resp.json()
         assert body["status"] in ("degraded", "error")
         assert body["redis"] is False
+
+    async def test_health_returns_503_when_postgres_down(self, redis_client):
+        """Returns HTTP 503 when PostgreSQL check fails."""
+        with (
+            patch(
+                "src.api.middleware.rate_limit.get_redis",
+                return_value=redis_client,
+            ),
+            patch(
+                "src.api.health._check_postgres",
+                new=AsyncMock(return_value=False),
+            ),
+            patch(
+                "src.api.health.get_redis",
+                return_value=redis_client,
+            ),
+        ):
+            from src.main import app
+
+            async with AsyncClient(
+                transport=ASGITransport(app=app), base_url="http://test"
+            ) as client:
+                resp = await client.get("/api/health")
+
+        assert resp.status_code == 503
+        body = resp.json()
+        assert body["status"] == "degraded"
+        assert body["pg"] is False

@@ -5,11 +5,25 @@ Jinja2 templating in URL/headers/body, response capture, non-2xx failure
 handling, transport failures, and response size limits.
 """
 
+from unittest.mock import patch
+
 import pytest
 import respx
 from httpx import Response
 
 from src.lib.utils import AppError
+
+
+@pytest.fixture(autouse=True)
+def mock_public_dns():
+    """Resolve synthetic example.com test hostnames to a public IP."""
+    async def _fake_resolve(hostname: str) -> list[str]:
+        if hostname.endswith(".example.com") or hostname == "example.com":
+            return ["93.184.216.34"]
+        raise OSError(f"Unexpected hostname in test DNS mock: {hostname}")
+
+    with patch("src.lib.ssrf.resolve_host_ips", side_effect=_fake_resolve):
+        yield
 
 
 class TestHttpExecutorHappyPath:
@@ -385,3 +399,100 @@ class TestHttpExecutorValidation:
             result = await executor.execute(config, context)
 
         assert result["status_code"] == 204
+
+
+class TestHttpExecutorSSRFAndRedirects:
+    """Tests for SSRF protection, redirect validation, and streaming body cap."""
+
+    @pytest.mark.parametrize(
+        "blocked_url",
+        [
+            "http://169.254.169.254/latest/meta-data/",
+            "http://127.0.0.1:8000/api/health",
+            "http://shared-postgres:5432/",
+            "http://[::ffff:10.0.0.1]/secret",
+            "http://localhost/admin",
+            "file:///etc/passwd",
+        ],
+    )
+    async def test_blocks_ssrf_url_before_request(self, blocked_url: str):
+        from src.steps.http import HttpExecutor
+
+        executor = HttpExecutor()
+        config = {"url": blocked_url, "method": "GET"}
+        context = {"trigger": {"payload": {}}, "steps": {}}
+
+        with pytest.raises(AppError) as exc_info:
+            await executor.execute(config, context)
+        assert exc_info.value.code == "SSRF_BLOCKED"
+
+    async def test_blocks_redirect_to_private_ip_when_following_redirects(self):
+        from src.steps.http import HttpExecutor
+
+        executor = HttpExecutor()
+        config = {
+            "url": "https://api.example.com/start",
+            "method": "GET",
+            "follow_redirects": True,
+        }
+        context = {"trigger": {"payload": {}}, "steps": {}}
+
+        with respx.mock:
+            respx.get("https://api.example.com/start").mock(
+                return_value=Response(
+                    302,
+                    headers={"Location": "http://169.254.169.254/latest/meta-data/"},
+                )
+            )
+            with pytest.raises(AppError) as exc_info:
+                await executor.execute(config, context)
+
+        assert exc_info.value.code == "SSRF_BLOCKED"
+
+    async def test_follows_public_redirect_and_strips_auth_cross_origin(self):
+        from src.steps.http import HttpExecutor
+
+        executor = HttpExecutor()
+        config = {
+            "url": "https://api.example.com/start",
+            "method": "GET",
+            "headers": {"Authorization": "Bearer topsecret", "X-Trace": "keep-me"},
+            "follow_redirects": True,
+        }
+        context = {"trigger": {"payload": {}}, "steps": {}}
+
+        with respx.mock:
+            respx.get("https://api.example.com/start").mock(
+                return_value=Response(
+                    302,
+                    headers={"Location": "https://other.example.com/final"},
+                )
+            )
+            final_route = respx.get("https://other.example.com/final").mock(
+                return_value=Response(200, text="done")
+            )
+            result = await executor.execute(config, context)
+
+        assert result["status_code"] == 200
+        assert result["body"] == "done"
+        sent_headers = final_route.calls[0].request.headers
+        assert "authorization" not in sent_headers
+        assert sent_headers["x-trace"] == "keep-me"
+
+    async def test_rejects_invalid_method_and_timeout(self):
+        from src.steps.http import HttpExecutor
+
+        executor = HttpExecutor()
+        context = {"trigger": {"payload": {}}, "steps": {}}
+
+        with pytest.raises(AppError) as exc_method:
+            await executor.execute(
+                {"url": "https://api.example.com/x", "method": "TRACE"}, context
+            )
+        assert exc_method.value.code == "STEP_CONFIG_ERROR"
+
+        with pytest.raises(AppError) as exc_timeout:
+            await executor.execute(
+                {"url": "https://api.example.com/x", "timeout_seconds": True}, context
+            )
+        assert exc_timeout.value.code == "STEP_CONFIG_ERROR"

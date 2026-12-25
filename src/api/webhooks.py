@@ -11,6 +11,7 @@ from typing import Any
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
+from src.api.workflow_models import REDACTED_VALUE, is_sensitive_header_name
 from src.config import settings
 from src.db.postgres import async_session_factory
 from src.engine.orchestrator import start_execution
@@ -26,6 +27,30 @@ from src.triggers.webhook import (
 logger = get_logger(__name__)
 
 router = APIRouter(tags=["webhooks"])
+
+
+_SENSITIVE_INBOUND_WEBHOOK_HEADERS = frozenset(
+    {
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "x-api-key",
+        "x-hub-signature-256",
+    }
+)
+
+
+def _sanitize_inbound_headers(headers: dict[str, str]) -> dict[str, str]:
+    """Redact credential/signature headers before persisting webhook deliveries."""
+    return {
+        k: (
+            REDACTED_VALUE
+            if k.lower() in _SENSITIVE_INBOUND_WEBHOOK_HEADERS
+            or is_sensitive_header_name(k)
+            else v
+        )
+        for k, v in headers.items()
+    }
 
 
 @router.post("/webhooks/{webhook_path}")
@@ -76,7 +101,7 @@ async def receive_webhook(
         payload = {}
 
     source_ip = request.client.host if request.client else None
-    request_headers = dict(request.headers)
+    request_headers = _sanitize_inbound_headers(dict(request.headers))
 
     async with async_session_factory() as session:
         # Check cache first, fall back to DB lookup

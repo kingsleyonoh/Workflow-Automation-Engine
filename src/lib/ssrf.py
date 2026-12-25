@@ -51,6 +51,8 @@ _EXTRA_BLOCKED_V4 = (
 
 _NAT64_WELL_KNOWN = ipaddress.ip_network("64:ff9b::/96")
 _NAT64_LOCAL = ipaddress.ip_network("64:ff9b:1::/48")
+_IPV4_TRANSLATED = ipaddress.ip_network("::ffff:0:0:0/96")
+_IPV4_COMPAT = ipaddress.ip_network("::/96")
 
 _OBFUSCATED_IPV4_LABEL = re.compile(r"^(?:0x[0-9a-f]+|0[0-7]+|[0-9]+)$", re.IGNORECASE)
 
@@ -90,6 +92,8 @@ def is_private_or_reserved_ip(raw_ip: str) -> bool:
     if isinstance(ip, ipaddress.IPv6Address):
         if ip.ipv4_mapped is not None:
             return is_private_or_reserved_ip(str(ip.ipv4_mapped))
+        if ip in _IPV4_TRANSLATED or ip in _IPV4_COMPAT:
+            return True
         if ip in _NAT64_LOCAL:
             return True
         if ip in _NAT64_WELL_KNOWN:

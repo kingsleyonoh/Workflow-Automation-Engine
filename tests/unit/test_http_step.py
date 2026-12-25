@@ -455,14 +455,21 @@ class TestHttpExecutorSSRFAndRedirects:
         executor = HttpExecutor()
         config = {
             "url": "https://api.example.com/start",
-            "method": "GET",
-            "headers": {"Authorization": "Bearer topsecret", "X-Trace": "keep-me"},
+            "method": "POST",
+            "headers": {
+                "Authorization": "Bearer topsecret",
+                "X-Webhook-Secret": "custom-secret",
+                "X-Custom-Token": "custom-token",
+                "Content-Type": "application/json",
+                "X-Trace": "keep-me",
+            },
+            "body": '{"hello":"world"}',
             "follow_redirects": True,
         }
         context = {"trigger": {"payload": {}}, "steps": {}}
 
         with respx.mock:
-            respx.get("https://api.example.com/start").mock(
+            respx.post("https://api.example.com/start").mock(
                 return_value=Response(
                     302,
                     headers={"Location": "https://other.example.com/final"},
@@ -477,6 +484,9 @@ class TestHttpExecutorSSRFAndRedirects:
         assert result["body"] == "done"
         sent_headers = final_route.calls[0].request.headers
         assert "authorization" not in sent_headers
+        assert "x-webhook-secret" not in sent_headers
+        assert "x-custom-token" not in sent_headers
+        assert "content-type" not in sent_headers
         assert sent_headers["x-trace"] == "keep-me"
 
     async def test_rejects_invalid_method_and_timeout(self):

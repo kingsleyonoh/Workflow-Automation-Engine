@@ -12,6 +12,7 @@ from urllib.parse import urljoin, urlparse, urlunparse
 
 import httpx
 
+from src.api.workflow_models import is_sensitive_header_name
 from src.config import settings
 from src.lib.expressions import evaluate_expression
 from src.lib.logger import get_logger
@@ -45,10 +46,12 @@ def _strip_url_query(url: str) -> str:
 def _same_origin(url_a: str, url_b: str) -> bool:
     """Return True if two URLs share scheme, hostname, and effective port."""
     pa, pb = urlparse(url_a), urlparse(url_b)
-    port_a = pa.port or (443 if pa.scheme == "https" else 80)
-    port_b = pb.port or (443 if pb.scheme == "https" else 80)
+    scheme_a = pa.scheme.lower()
+    scheme_b = pb.scheme.lower()
+    port_a = pa.port or (443 if scheme_a == "https" else 80)
+    port_b = pb.port or (443 if scheme_b == "https" else 80)
     return (
-        pa.scheme.lower() == pb.scheme.lower()
+        scheme_a == scheme_b
         and (pa.hostname or "").lower() == (pb.hostname or "").lower()
         and port_a == port_b
     )
@@ -57,7 +60,10 @@ def _same_origin(url_a: str, url_b: str) -> bool:
 def _strip_sensitive_headers(headers: dict[str, str]) -> dict[str, str]:
     """Remove credential-bearing headers when redirecting across origins."""
     return {
-        k: v for k, v in headers.items() if k.lower() not in SENSITIVE_REDIRECT_HEADERS
+        k: v
+        for k, v in headers.items()
+        if k.lower() not in SENSITIVE_REDIRECT_HEADERS
+        and not is_sensitive_header_name(k)
     }
 
 
@@ -189,11 +195,17 @@ class HttpExecutor(BaseStepExecutor):
                 follow_redirects=False,
             ) as client:
                 for redirect_count in range(MAX_REDIRECTS + 1):
+                    remaining_timeout = timeout_seconds - (time.monotonic() - start)
+                    if remaining_timeout <= 0:
+                        raise httpx.TimeoutException(
+                            "Cumulative timeout exhausted across redirects"
+                        )
                     async with client.stream(
                         method=current_method,
                         url=current_url,
                         headers=current_headers,
                         content=current_content,
+                        timeout=remaining_timeout,
                     ) as response:
                         status_code = response.status_code
                         response_headers = dict(response.headers)
@@ -228,6 +240,12 @@ class HttpExecutor(BaseStepExecutor):
                             ):
                                 current_method = "GET"
                                 current_content = None
+                                current_headers = {
+                                    k: v
+                                    for k, v in current_headers.items()
+                                    if k.lower()
+                                    not in ("content-length", "content-type")
+                                }
 
                             current_url = next_url
                             continue

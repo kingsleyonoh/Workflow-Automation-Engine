@@ -1,10 +1,11 @@
 """Pydantic request/response models for workflow CRUD API.
 
 Defines the schemas for creating, updating, and listing workflows,
-plus cursor-based pagination helpers.
+plus cursor-based pagination helpers and secret header redaction.
 """
 
 import base64
+import copy
 import uuid
 from datetime import datetime
 from typing import Any
@@ -13,6 +14,59 @@ from pydantic import BaseModel, Field
 
 from src.db.models import Workflow
 from src.lib.utils import AppError, generate_uuid
+
+REDACTED_VALUE = "***REDACTED***"
+
+_SENSITIVE_HEADER_EXACT = frozenset(
+    {
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "set-cookie",
+        "x-api-key",
+        "api-key",
+        "x-auth-token",
+        "x-access-token",
+        "x-secret",
+    }
+)
+
+_SENSITIVE_HEADER_SUBSTRINGS = (
+    "secret",
+    "token",
+    "password",
+    "passwd",
+    "credential",
+    "api-key",
+    "apikey",
+    "auth",
+)
+
+
+def is_sensitive_header_name(header_name: str) -> bool:
+    """Return True if an HTTP header name may carry secrets or credentials."""
+    lowered = header_name.strip().lower()
+    if lowered in _SENSITIVE_HEADER_EXACT:
+        return True
+    return any(marker in lowered for marker in _SENSITIVE_HEADER_SUBSTRINGS)
+
+
+def sanitize_steps_for_response(steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return a deep copy of workflow steps with sensitive HTTP headers redacted."""
+    sanitized = copy.deepcopy(steps)
+    for step in sanitized:
+        if not isinstance(step, dict):
+            continue
+        config = step.get("config")
+        if not isinstance(config, dict):
+            continue
+        headers = config.get("headers")
+        if isinstance(headers, dict):
+            config["headers"] = {
+                key: REDACTED_VALUE if is_sensitive_header_name(str(key)) else val
+                for key, val in headers.items()
+            }
+    return sanitized
 
 
 class WorkflowCreateRequest(BaseModel):
@@ -67,14 +121,14 @@ def generate_webhook_path() -> str:
 
 
 def workflow_to_response(wf: Workflow) -> WorkflowResponse:
-    """Convert a Workflow ORM model to a response model."""
+    """Convert a Workflow ORM model to a response model with secret headers redacted."""
     return WorkflowResponse(
         id=wf.id,
         name=wf.name,
         description=wf.description,
         trigger_type=wf.trigger_type,
-        trigger_config=wf.trigger_config or {},
-        steps=wf.steps or [],
+        trigger_config=copy.deepcopy(wf.trigger_config or {}),
+        steps=sanitize_steps_for_response(wf.steps or []),
         is_active=wf.is_active,
         webhook_path=wf.webhook_path,
         created_at=wf.created_at,

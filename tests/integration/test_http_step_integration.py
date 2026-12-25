@@ -10,6 +10,8 @@ methods, these integration tests exercise the full executor pipeline
 with realistic configurations and context structures.
 """
 
+from unittest.mock import patch
+
 import httpx
 import pytest
 import respx
@@ -19,6 +21,18 @@ from src.lib.utils import AppError
 from src.steps.http import HttpExecutor
 
 pytestmark = pytest.mark.integration
+
+
+@pytest.fixture(autouse=True)
+def mock_public_dns():
+    """Resolve synthetic api.external.com hostname to a public IP for respx tests."""
+    async def _fake_resolve(hostname: str) -> list[str]:
+        if hostname == "api.external.com":
+            return ["93.184.216.34"]
+        raise OSError(f"Unexpected hostname: {hostname}")
+
+    with patch("src.lib.ssrf.resolve_host_ips", side_effect=_fake_resolve):
+        yield
 
 
 class TestHttpStepSuccessResponses:

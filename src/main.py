@@ -39,8 +39,8 @@ logger = get_logger(__name__)
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Application lifespan handler for startup and shutdown events.
 
-    Startup: configure logging, initialize connections (future).
-    Shutdown: close connections and clean up resources (future).
+    Startup: configure logging, initialize connections.
+    Shutdown: close connections and clean up resources.
     """
     configure_logging()
     logger.info(
@@ -70,9 +70,23 @@ app = FastAPI(
     description="Backend engine for executing multi-step DAG workflows.",
     version="0.1.0",
     lifespan=lifespan,
+    docs_url=None if settings.is_production else "/docs",
+    redoc_url=None if settings.is_production else "/redoc",
+    openapi_url=None if settings.is_production else "/openapi.json",
 )
 
-# CORS — permissive in development, restrict in production
+# Starlette middleware runs LIFO (last registered wraps outermost).
+# Request flow: CORSMiddleware -> RateLimitMiddleware -> AuthMiddleware -> Router.
+# This ensures unauthenticated floods are rate-limited BEFORE hitting Postgres/bcrypt
+# and CORS headers are attached even on 401/429 responses.
+
+# 1. Innermost: Auth middleware — validates X-API-Key header on protected paths
+app.add_middleware(AuthMiddleware)
+
+# 2. Middle: Rate limiting — Redis sliding window counter, bounded per-route keys
+app.add_middleware(RateLimitMiddleware)
+
+# 3. Outermost: CORS — permissive in development, restrict in production
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"] if settings.is_development else [],
@@ -80,12 +94,6 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-# Rate limiting — Redis sliding window counter, per-route limits
-app.add_middleware(RateLimitMiddleware)
-
-# Auth middleware — validates X-API-Key header on protected paths
-app.add_middleware(AuthMiddleware)
 
 # Wire error handlers into the app
 app.add_exception_handler(AppError, app_error_handler)  # type: ignore[arg-type]

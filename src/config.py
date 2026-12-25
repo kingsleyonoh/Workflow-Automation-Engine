@@ -40,6 +40,7 @@ class Settings(BaseSettings):
     http_step_timeout: int = 30
     max_response_body_size: int = 1_048_576
     max_sub_workflow_depth: int = 3
+    http_allowed_internal_hosts: str = ""
 
     # Webhooks
     max_payload_size: int = 1_048_576

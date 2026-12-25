@@ -450,7 +450,6 @@ async def stream_execution(
         finally:
             await pubsub.unsubscribe(channel)
             await pubsub.aclose()
-            await redis.aclose()
 
     return StreamingResponse(
         event_generator(),

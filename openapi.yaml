@@ -11,8 +11,8 @@ info:
 servers:
   - url: http://localhost:8000
     description: Local development
-  - url: https://wae.kingsleyonoh.com
-    description: Production (Hetzner VPS)
+  - url: https://workflows.kingsleyonoh.com
+    description: Production (DigitalOcean VPS)
 security:
   - ApiKeyAuth: []
 components:

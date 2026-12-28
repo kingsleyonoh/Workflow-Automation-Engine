@@ -5,9 +5,10 @@ template expressions. Supports step output references and trigger payload
 access within execution context. NEVER uses default jinja2.Environment.
 """
 
+from functools import lru_cache
 from typing import Any
 
-from jinja2 import StrictUndefined, TemplateSyntaxError, UndefinedError
+from jinja2 import StrictUndefined, Template, TemplateSyntaxError, UndefinedError
 from jinja2.sandbox import SandboxedEnvironment, SecurityError
 
 from src.lib.logger import get_logger
@@ -16,6 +17,12 @@ from src.lib.utils import AppError
 logger = get_logger(__name__)
 
 _env = SandboxedEnvironment(undefined=StrictUndefined)
+
+
+@lru_cache(maxsize=512)
+def _compile_template(template: str) -> Template:
+    """Compile and cache a sandboxed Jinja2 template string."""
+    return _env.from_string(template)
 
 
 def evaluate_expression(template: str, context: dict[str, Any]) -> str:
@@ -44,7 +51,7 @@ def evaluate_expression(template: str, context: dict[str, Any]) -> str:
     safe_context = {k: v for k, v in context.items() if not k.startswith("_")}
 
     try:
-        compiled = _env.from_string(template)
+        compiled = _compile_template(template)
         return compiled.render(**safe_context)
     except TemplateSyntaxError as exc:
         logger.warning(

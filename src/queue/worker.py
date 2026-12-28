@@ -63,8 +63,11 @@ async def on_shutdown(ctx: dict[str, Any]) -> None:
     from src.db.postgres import dispose_engine
     from src.db.redis import _client as shared_redis
     from src.db.redis import close_redis
+    from src.queue.tasks import close_arq_pool
 
     logger.info("worker_shutdown")
+
+    await close_arq_pool()
 
     redis = ctx.get("redis")
     if redis is not None:

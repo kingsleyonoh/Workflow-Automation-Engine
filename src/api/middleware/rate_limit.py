@@ -38,6 +38,19 @@ ROUTE_LIMITS: list[tuple[str, str, int]] = [
 DEFAULT_LIMIT = 100
 WINDOW_SECONDS = 60
 
+# Single-RTT atomic sliding-window increment + expiry guard.
+_RATE_LIMIT_LUA = """
+local current = redis.call('INCR', KEYS[1])
+local ttl = redis.call('TTL', KEYS[1])
+if current == 1 or ttl == -1 then
+    redis.call('EXPIRE', KEYS[1], ARGV[1])
+    ttl = tonumber(ARGV[1])
+elseif ttl < 0 then
+    ttl = tonumber(ARGV[1])
+end
+return {current, ttl}
+"""
+
 
 def _match_route_limit(method: str, path: str) -> tuple[str, int]:
     """Match a request method and path to a bounded route bucket and RPM limit.
@@ -98,18 +111,11 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
 
         try:
             redis = get_redis()
-            current = await redis.incr(redis_key)
-
-            if current == 1:
-                await redis.expire(redis_key, WINDOW_SECONDS)
-
-            ttl = await redis.ttl(redis_key)
-            if ttl == -1:
-                # Key has no expiry (e.g., process crashed between INCR and EXPIRE)
-                await redis.expire(redis_key, WINDOW_SECONDS)
-                ttl = WINDOW_SECONDS
-            elif ttl < 0:
-                ttl = WINDOW_SECONDS
+            current_raw, ttl_raw = await redis.eval(
+                _RATE_LIMIT_LUA, 1, redis_key, WINDOW_SECONDS
+            )
+            current = int(current_raw)
+            ttl = int(ttl_raw)
 
             reset_at = now + ttl
             remaining = max(0, limit - current)

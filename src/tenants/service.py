@@ -4,6 +4,7 @@ Handles tenant lifecycle: registration with bcrypt-hashed API keys,
 key validation by prefix lookup + bcrypt verify, and tenant existence checks.
 """
 
+import asyncio
 import secrets
 
 import bcrypt
@@ -50,9 +51,12 @@ async def register_tenant(
         TenantWithKey with the full API key for one-time display.
     """
     api_key = _generate_api_key()
-    api_key_hash = bcrypt.hashpw(
-        api_key.encode("utf-8"),
-        bcrypt.gensalt(),
+    api_key_hash = (
+        await asyncio.to_thread(
+            bcrypt.hashpw,
+            api_key.encode("utf-8"),
+            bcrypt.gensalt(),
+        )
     ).decode("utf-8")
     api_key_prefix = api_key[:API_KEY_LOOKUP_PREFIX_LENGTH]
 
@@ -117,7 +121,8 @@ async def validate_api_key(
             status_code=401,
         )
 
-    if not bcrypt.checkpw(
+    if not await asyncio.to_thread(
+        bcrypt.checkpw,
         api_key.encode("utf-8"),
         tenant.api_key_hash.encode("utf-8"),
     ):

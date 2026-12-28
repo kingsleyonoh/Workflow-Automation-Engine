@@ -5,10 +5,11 @@ dispatches to the correct executor, and handles success/failure.
 Also provides dispatch_step for enqueuing jobs.
 """
 
+import asyncio
 import uuid
 from typing import Any
 
-from arq import create_pool
+from arq import ArqRedis, create_pool
 from arq.connections import RedisSettings
 
 from src.config import settings
@@ -174,36 +175,76 @@ async def execute_step(
             raise
 
 
+_arq_pool: ArqRedis | None = None
+_arq_pool_url: str | None = None
+_arq_pool_loop: asyncio.AbstractEventLoop | None = None
+
+
+def _current_running_loop() -> asyncio.AbstractEventLoop | None:
+    """Return the active event loop if inside one, otherwise None."""
+    try:
+        return asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+
+
+async def _get_arq_pool() -> ArqRedis:
+    """Return a shared arq Redis pool bound to the current event loop and URL."""
+    global _arq_pool, _arq_pool_url, _arq_pool_loop
+    running_loop = _current_running_loop()
+    loop_changed = _arq_pool_loop is not None and (
+        _arq_pool_loop.is_closed()
+        or (running_loop is not None and _arq_pool_loop is not running_loop)
+    )
+    if _arq_pool is None or _arq_pool_url != settings.redis_url or loop_changed:
+        redis_settings = _parse_redis_url(settings.redis_url)
+        _arq_pool = await create_pool(redis_settings)
+        _arq_pool_url = settings.redis_url
+        _arq_pool_loop = running_loop
+    return _arq_pool
+
+
+async def close_arq_pool() -> None:
+    """Close the shared arq Redis pool during shutdown."""
+    global _arq_pool, _arq_pool_url, _arq_pool_loop
+    if _arq_pool is not None:
+        pool = _arq_pool
+        loop = _arq_pool_loop
+        _arq_pool = None
+        _arq_pool_url = None
+        _arq_pool_loop = None
+        if loop is not None and loop.is_closed():
+            return
+        try:
+            await pool.aclose()
+        except RuntimeError:
+            pass
+
+
 async def dispatch_step(
     redis: Any,
     step_execution_id: str,
     execution_id: str,
     tenant_id: str,
 ) -> None:
-    """Enqueue a step execution job to the arq queue.
+    """Enqueue a step execution job to the arq queue using a shared Redis pool.
 
     Args:
-        redis: Redis client instance (unused directly, but kept for
-               interface consistency — arq creates its own pool).
+        redis: Redis client instance (unused directly; kept for interface consistency).
         step_execution_id: UUID of the step execution to process.
         execution_id: UUID of the parent execution.
         tenant_id: UUID of the tenant.
     """
-    redis_settings = _parse_redis_url(settings.redis_url)
-    pool = await create_pool(redis_settings)
-
-    try:
-        job = await pool.enqueue_job(
-            "execute_step",
-            step_execution_id,
-            execution_id,
-            tenant_id,
-        )
-        logger.info(
-            "step_dispatched",
-            step_execution_id=step_execution_id,
-            execution_id=execution_id,
-            job_id=job.job_id if job else None,
-        )
-    finally:
-        await pool.aclose()
+    pool = await _get_arq_pool()
+    job = await pool.enqueue_job(
+        "execute_step",
+        step_execution_id,
+        execution_id,
+        tenant_id,
+    )
+    logger.info(
+        "step_dispatched",
+        step_execution_id=step_execution_id,
+        execution_id=execution_id,
+        job_id=job.job_id if job else None,
+    )

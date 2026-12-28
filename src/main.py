@@ -30,6 +30,7 @@ from src.db.postgres import dispose_engine
 from src.db.redis import close_redis
 from src.lib.logger import configure_logging, get_logger
 from src.lib.utils import AppError
+from src.queue.tasks import close_arq_pool
 from src.triggers.cron import start_scheduler, stop_scheduler
 
 logger = get_logger(__name__)
@@ -61,6 +62,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     logger.info("app_shutdown")
     await stop_scheduler()
+    await close_arq_pool()
     await dispose_engine()
     await close_redis()
 

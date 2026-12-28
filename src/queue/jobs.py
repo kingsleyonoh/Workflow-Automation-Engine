@@ -41,19 +41,17 @@ async def cleanup_stale_executions(ctx: dict[str, Any]) -> int:
     now = utc_now()
 
     async with session_factory() as session:
-        # Find stale executions
-        stmt = select(Execution).where(
+        # Select only IDs to avoid loading large JSONB context/trigger_data rows into memory
+        stmt = select(Execution.id).where(
             Execution.status == "running",
             Execution.started_at < cutoff,
         )
         result = await session.execute(stmt)
-        stale_executions = result.scalars().all()
+        stale_ids = list(result.scalars().all())
 
-        if not stale_executions:
+        if not stale_ids:
             logger.info("stale_cleanup_complete", count=0)
             return 0
-
-        stale_ids = [ex.id for ex in stale_executions]
 
         # Mark stale executions as failed
         await session.execute(

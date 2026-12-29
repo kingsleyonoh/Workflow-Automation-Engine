@@ -14,6 +14,7 @@ import hashlib
 import hmac
 import os
 import time
+import tracemalloc
 import uuid
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -241,6 +242,152 @@ class TestJinja2DoSHardening:
         assert evaluate_expression("{{ 'a\\nb' | indent(2) }}", {}) == "a\n  b"
         assert evaluate_expression("{{ 'hello world' | wordwrap(5) }}", {}) == (
             "hello\nworld"
+        )
+        assert evaluate_expression('{{ "{0:.2f}".format(3.14159) }}', {}) == "3.14"
+        assert (
+            evaluate_expression(
+                '{{ "{name}: {val:>5}".format_map({"name": "score", "val": 42}) }}',
+                {},
+            )
+            == "score:    42"
+        )
+        assert evaluate_expression('{{ "%s=%d" % ("x", 42) }}', {}) == "x=42"
+        assert evaluate_expression('{{ "%*s" % (10, "hi") }}', {}) == "        hi"
+        assert (
+            evaluate_expression('{{ "%*s" | format(10, "hi") }}', {}) == "        hi"
+        )
+        assert (
+            evaluate_expression('{{ "100%% of %s" % "users" }}', {})
+            == "100% of users"
+        )
+
+    @pytest.mark.parametrize(
+        ("case_id", "tpl", "ctx", "expected_snippet"),
+        [
+            (
+                "format_nested_dict_width",
+                '{{ "{0:{w[n]}}".format("a", w={"n": 50000000}) | length }}',
+                {},
+                "Dynamic format specifiers are not allowed",
+            ),
+            (
+                "format_map_nested_dict_width",
+                '{{ "{a:{w[n]}}".format_map({"a": "x", "w": {"n": 50000000}}) '
+                "| length }}",
+                {},
+                "Dynamic format specifiers are not allowed",
+            ),
+            (
+                "format_nested_attr_width",
+                '{{ "{0:{w.n}}".format("a", w=namespace(n=50000000)) | length }}',
+                {},
+                "Dynamic format specifiers are not allowed",
+            ),
+            (
+                "format_nested_list_width",
+                '{{ "{0:{w[0]}}".format("a", w=[50000000]) | length }}',
+                {},
+                "Dynamic format specifiers are not allowed",
+            ),
+            (
+                "format_nested_dict_precision",
+                '{{ "{0:.{w[n]}f}".format(1.0, w={"n": 50000000}) | length }}',
+                {},
+                "Dynamic format specifiers are not allowed",
+            ),
+            (
+                "format_string_width_kwarg",
+                '{{ "{0:{w}}".format("a", w="50000000") | length }}',
+                {},
+                "Dynamic format specifiers are not allowed",
+            ),
+            (
+                "format_string_precision_kwarg",
+                '{{ "{0:{w}}".format(1.0, w=".50000000f") | length }}',
+                {},
+                "Dynamic format specifiers are not allowed",
+            ),
+            (
+                "format_string_align_width_pos",
+                '{{ "{0:{1}}".format("a", "<50000000") | length }}',
+                {},
+                "Dynamic format specifiers are not allowed",
+            ),
+            (
+                "format_repeated_dynamic_spec",
+                '{{ ("{0:{w}}" * 50).format("a", w=1000000) | length }}',
+                {},
+                "Dynamic format specifiers are not allowed",
+            ),
+            (
+                "printf_cumulative_star_binop",
+                "{{ (('%*s' * 50) % args) | length }}",
+                {"args": (1_000_000, "a") * 50},
+                "Format string width",
+            ),
+            (
+                "printf_cumulative_star_filter",
+                "{{ (('%*s' * 50) | format(*args)) | length }}",
+                {"args": (1_000_000, "a") * 50},
+                "Format string width",
+            ),
+            (
+                "printf_cumulative_neg_star_binop",
+                "{{ (('%*s' * 50) % neg_args) | length }}",
+                {"neg_args": (-1_000_000, "a") * 50},
+                "Format string width",
+            ),
+            (
+                "format_repeated_static_width",
+                '{{ ("{0:1000000}" * 50).format("a") | length }}',
+                {},
+                "Format string width",
+            ),
+            (
+                "printf_repeated_output_binop",
+                "{{ (('%s' * 5000) % big_args) | length }}",
+                {"big_args": ("a" * 1000,) * 5000},
+                "Formatted output exceeds",
+            ),
+            (
+                "printf_repeated_output_filter",
+                "{{ (('%s' * 5000) | format(*big_args)) | length }}",
+                {"big_args": ("a" * 1000,) * 5000},
+                "Formatted output exceeds",
+            ),
+            (
+                "printf_bool_star_rejected",
+                "{{ (('%*s' * 50) % bool_args) | length }}",
+                {"bool_args": (True, "a") * 50},
+                "Format string width must be an integer",
+            ),
+            (
+                "printf_empty_dot_precision_width",
+                "{{ ('%10000000.s' % 'a') | length }}",
+                {},
+                "Format string width",
+            ),
+        ],
+    )
+    def test_format_pre_allocation_guards_tracemalloc(
+        self, case_id, tpl, ctx, expected_snippet
+    ):
+        from src.lib.expressions import evaluate_expression
+
+        peak_limit = 2 * 1024 * 1024
+        tracemalloc.start()
+        try:
+            with pytest.raises(AppError) as exc_info:
+                evaluate_expression(tpl, ctx)
+        finally:
+            _, peak = tracemalloc.get_traced_memory()
+            tracemalloc.stop()
+
+        assert exc_info.value.code == "EXPRESSION_ERROR", case_id
+        assert "Unsafe expression blocked" in exc_info.value.message, case_id
+        assert expected_snippet in exc_info.value.message, case_id
+        assert peak < peak_limit, (
+            f"{case_id} allocated peak {peak} bytes (>= {peak_limit})"
         )
 
     def test_oversized_rendered_output_rejected(self):

@@ -10,7 +10,7 @@ jinja2.Environment.
 
 import re
 import string
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from functools import lru_cache, update_wrapper
 from typing import Any
 
@@ -41,10 +41,19 @@ MAX_EXPONENT = 1_000
 MAX_POW_BITS = 100_000
 
 _SEQUENCE_TYPES = (str, bytes, bytearray, list, tuple)
-_PRINTF_SPEC_RE = re.compile(
-    r"%(?:\([^)]*\))?[#0\- +]*(\*|\d+)?(?:\.(\*|\d+))?[hlL]?[a-zA-Z]"
-)
 _STR_FORMAT_SPEC_NUM_RE = re.compile(r"\d+")
+_STR_FORMAT_PREC_RE = re.compile(r"\.(\d+)")
+
+
+def _estimate_value_length(value: Any) -> int:
+    """Return a cheap O(1) lower-bound length estimate without calling str()."""
+    if isinstance(value, (str, bytes, bytearray)):
+        return len(value)
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value.bit_length() // 3 + 1
+    if isinstance(value, (list, tuple, dict, set)):
+        return max(2, len(value))
+    return 0
 
 
 def _bounded_range(*args: int) -> range:
@@ -61,83 +70,253 @@ def _validate_printf_format(
     fmt: str | bytes | bytearray,
     args: Any,
 ) -> None:
-    """Reject printf-style format strings with excessive width/precision."""
+    """Reject printf-style format strings with excessive widths or output."""
     fmt_str = (
         fmt.decode("latin-1") if isinstance(fmt, (bytes, bytearray)) else str(fmt)
     )
-    cleaned = fmt_str.replace("%%", "")
+    pos_args: tuple[Any, ...] = args if isinstance(args, tuple) else (args,)
+    mapping: Mapping[Any, Any] | None = args if isinstance(args, Mapping) else None
 
     total_width = 0
-    uses_dynamic_star = False
-    for match in _PRINTF_SPEC_RE.finditer(cleaned):
-        width, precision = match.group(1), match.group(2)
-        if width == "*" or precision == "*":
-            uses_dynamic_star = True
-        if width and width.isdigit():
-            w_val = int(width)
+    total_output = 0
+    arg_idx = 0
+    i = 0
+    n = len(fmt_str)
+
+    while i < n:
+        pct = fmt_str.find("%", i)
+        if pct == -1:
+            total_output += n - i
+            if total_output > MAX_RENDERED_LENGTH:
+                raise SecurityError(
+                    "Formatted output exceeds maximum allowed size."
+                )
+            break
+
+        total_output += pct - i
+        if total_output > MAX_RENDERED_LENGTH:
+            raise SecurityError(
+                "Formatted output exceeds maximum allowed size."
+            )
+
+        i = pct + 1
+        if i >= n:
+            break
+
+        # Escaped literal "%%" consumes no arguments.
+        if fmt_str[i] == "%":
+            total_output += 1
+            if total_output > MAX_RENDERED_LENGTH:
+                raise SecurityError(
+                    "Formatted output exceeds maximum allowed size."
+                )
+            i += 1
+            continue
+
+        mapping_key: str | None = None
+        if fmt_str[i] == "(":
+            key_start = i + 1
+            depth = 1
+            i += 1
+            while i < n and depth > 0:
+                if fmt_str[i] == "(":
+                    depth += 1
+                elif fmt_str[i] == ")":
+                    depth -= 1
+                i += 1
+            if depth != 0:
+                break
+            mapping_key = fmt_str[key_start : i - 1]
+
+        while i < n and fmt_str[i] in "#0- +":
+            i += 1
+
+        width_token: str | None = None
+        if i < n and fmt_str[i] == "*":
+            width_token = "*"
+            i += 1
+        else:
+            w_start = i
+            while i < n and fmt_str[i].isdigit():
+                i += 1
+            if i > w_start:
+                width_token = fmt_str[w_start:i]
+
+        prec_token: str | None = None
+        if i < n and fmt_str[i] == ".":
+            i += 1
+            if i < n and fmt_str[i] == "*":
+                prec_token = "*"
+                i += 1
+            else:
+                p_start = i
+                while i < n and fmt_str[i].isdigit():
+                    i += 1
+                prec_token = fmt_str[p_start:i]
+
+        if i < n and fmt_str[i] in "hlL":
+            i += 1
+
+        if i >= n:
+            break
+        conv = fmt_str[i]
+        i += 1
+
+        w_val = 0
+        if width_token == "*":
+            if mapping_key is not None or arg_idx >= len(pos_args):
+                raise SecurityError(
+                    "Format string width specifier is malformed."
+                )
+            raw_w = pos_args[arg_idx]
+            arg_idx += 1
+            if isinstance(raw_w, bool) or not isinstance(raw_w, int):
+                raise SecurityError(
+                    "Format string width must be an integer."
+                )
+            w_val = abs(int(raw_w))
             if w_val > MAX_RENDERED_LENGTH:
                 raise SecurityError(
                     "Format string width exceeds maximum allowed size."
                 )
             total_width += w_val
-        if precision and precision.isdigit():
-            p_val = int(precision)
+            if total_width > MAX_RENDERED_LENGTH:
+                raise SecurityError(
+                    "Format string width exceeds maximum allowed size."
+                )
+        elif width_token is not None:
+            w_val = int(width_token)
+            if w_val > MAX_RENDERED_LENGTH:
+                raise SecurityError(
+                    "Format string width exceeds maximum allowed size."
+                )
+            total_width += w_val
+            if total_width > MAX_RENDERED_LENGTH:
+                raise SecurityError(
+                    "Format string width exceeds maximum allowed size."
+                )
+
+        p_val: int | None = None
+        if prec_token == "*":
+            if mapping_key is not None or arg_idx >= len(pos_args):
+                raise SecurityError(
+                    "Format string precision specifier is malformed."
+                )
+            raw_p = pos_args[arg_idx]
+            arg_idx += 1
+            if isinstance(raw_p, bool) or not isinstance(raw_p, int):
+                raise SecurityError(
+                    "Format string precision must be an integer."
+                )
+            p_val = abs(int(raw_p))
             if p_val > MAX_RENDERED_LENGTH:
                 raise SecurityError(
                     "Format string precision exceeds maximum allowed size."
                 )
-        if total_width > MAX_RENDERED_LENGTH:
-            raise SecurityError(
-                "Format string width exceeds maximum allowed size."
-            )
-
-    if uses_dynamic_star:
-        arg_values = args if isinstance(args, tuple) else (args,)
-        for item in arg_values:
-            if (
-                isinstance(item, int)
-                and not isinstance(item, bool)
-                and abs(item) > MAX_RENDERED_LENGTH
-            ):
+            total_width += p_val
+            if total_width > MAX_RENDERED_LENGTH:
                 raise SecurityError(
                     "Format string width exceeds maximum allowed size."
                 )
+        elif prec_token is not None:
+            p_val = int(prec_token) if prec_token else 0
+            if p_val > MAX_RENDERED_LENGTH:
+                raise SecurityError(
+                    "Format string precision exceeds maximum allowed size."
+                )
+            total_width += p_val
+            if total_width > MAX_RENDERED_LENGTH:
+                raise SecurityError(
+                    "Format string width exceeds maximum allowed size."
+                )
+
+        val: Any = None
+        if mapping_key is not None:
+            if mapping is not None and mapping_key in mapping:
+                val = mapping[mapping_key]
+        elif arg_idx < len(pos_args):
+            val = pos_args[arg_idx]
+            arg_idx += 1
+
+        val_len = _estimate_value_length(val)
+        if (
+            p_val is not None
+            and conv in ("s", "r", "a", "b")
+            and isinstance(val, (str, bytes, bytearray))
+        ):
+            val_len = min(val_len, p_val)
+
+        total_output += max(w_val, p_val or 0, val_len)
+        if total_output > MAX_RENDERED_LENGTH:
+            raise SecurityError(
+                "Formatted output exceeds maximum allowed size."
+            )
 
 
 def _validate_str_format_call(
     fmt: str,
     args: tuple[Any, ...],
-    kwargs: dict[str, Any],
+    kwargs: Mapping[Any, Any],
 ) -> None:
-    """Reject str.format() width/precision specifiers exceeding MAX_RENDERED_LENGTH."""
+    """Reject dynamic format specs and excessive str.format()/format_map() widths."""
     formatter = string.Formatter()
     total_width = 0
-    for _literal, _field, format_spec, _conv in formatter.parse(fmt):
-        if not format_spec:
+    total_output = 0
+    auto_index = 0
+
+    for literal, field_name, format_spec, _conv in formatter.parse(fmt):
+        total_output += len(literal)
+        if total_output > MAX_RENDERED_LENGTH:
+            raise SecurityError(
+                "Formatted output exceeds maximum allowed size."
+            )
+        if field_name is None:
             continue
-        # Check literal numbers inside format_spec (e.g. "{0:10000000}")
-        for num_str in _STR_FORMAT_SPEC_NUM_RE.findall(format_spec):
-            val = int(num_str)
-            if val > MAX_RENDERED_LENGTH:
+
+        field_width = 0
+        spec_prec: int | None = None
+        if format_spec:
+            if "{" in format_spec or "}" in format_spec:
                 raise SecurityError(
-                    "Format string width exceeds maximum allowed size."
+                    "Dynamic format specifiers are not allowed"
                 )
-            total_width += val
-        # If format_spec uses nested replacement fields (e.g. "{0:{1}}"),
-        # check numeric values in args/kwargs.
-        if "{" in format_spec:
-            for item in (*args, *kwargs.values()):
-                if (
-                    isinstance(item, int)
-                    and not isinstance(item, bool)
-                    and abs(item) > MAX_RENDERED_LENGTH
-                ):
+            for num_str in _STR_FORMAT_SPEC_NUM_RE.findall(format_spec):
+                val = int(num_str)
+                if val > MAX_RENDERED_LENGTH:
                     raise SecurityError(
                         "Format string width exceeds maximum allowed size."
                     )
-        if total_width > MAX_RENDERED_LENGTH:
+                field_width = max(field_width, val)
+                total_width += val
+                if total_width > MAX_RENDERED_LENGTH:
+                    raise SecurityError(
+                        "Format string width exceeds maximum allowed size."
+                    )
+            prec_match = _STR_FORMAT_PREC_RE.search(format_spec)
+            if prec_match is not None:
+                spec_prec = int(prec_match.group(1))
+
+        field_val: Any = None
+        if field_name == "":
+            if auto_index < len(args):
+                field_val = args[auto_index]
+            auto_index += 1
+        elif "." not in field_name and "[" not in field_name:
+            if field_name.isdigit():
+                idx = int(field_name)
+                if idx < len(args):
+                    field_val = args[idx]
+            elif field_name in kwargs:
+                field_val = kwargs[field_name]
+
+        val_len = _estimate_value_length(field_val)
+        if spec_prec is not None and isinstance(field_val, (str, bytes, bytearray)):
+            val_len = min(val_len, spec_prec)
+
+        total_output += max(field_width, val_len)
+        if total_output > MAX_RENDERED_LENGTH:
             raise SecurityError(
-                "Format string width exceeds maximum allowed size."
+                "Formatted output exceeds maximum allowed size."
             )
 
 
@@ -464,8 +643,12 @@ class _HardenedSandboxedEnvironment(SandboxedEnvironment):
 
         def _bounded_format_wrapper(*args: Any, **kwargs: Any) -> str:
             if is_format_map:
-                if not kwargs and len(args) == 1 and isinstance(args[0], dict):
-                    _validate_str_format_call(fmt_str, (), args[0])
+                mapping: Mapping[Any, Any] = (
+                    args[0]
+                    if not kwargs and len(args) == 1 and isinstance(args[0], Mapping)
+                    else {}
+                )
+                _validate_str_format_call(fmt_str, (), mapping)
             else:
                 _validate_str_format_call(fmt_str, args, kwargs)
             result = wrapped(*args, **kwargs)
@@ -528,6 +711,13 @@ class _HardenedSandboxedEnvironment(SandboxedEnvironment):
                 args = (items, *args[1:])
             elif method_name == "format" and isinstance(owner, str):
                 _validate_str_format_call(owner, args, kwargs)
+            elif method_name == "format_map" and isinstance(owner, str):
+                mapping: Mapping[Any, Any] = (
+                    args[0]
+                    if not kwargs and len(args) == 1 and isinstance(args[0], Mapping)
+                    else {}
+                )
+                _validate_str_format_call(owner, (), mapping)
 
         result = super().call(__context, __obj, *args, **kwargs)
         if (

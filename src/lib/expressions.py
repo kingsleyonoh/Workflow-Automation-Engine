@@ -18,6 +18,7 @@ from collections.abc import (
     Mapping,
     MappingView,
     Sequence,
+    Sized,
 )
 from functools import lru_cache, update_wrapper
 from typing import Any
@@ -47,10 +48,17 @@ MAX_TEMPLATE_LENGTH = 10_000
 MAX_RENDERED_LENGTH = 1_048_576
 MAX_RANGE_LENGTH = 1_000
 MAX_SEQUENCE_REPEAT = 10_000
+MAX_CONTAINER_LENGTH = 100_000
 MAX_EXPONENT = 1_000
 MAX_POW_BITS = 100_000
 
 _SEQUENCE_TYPES = (str, bytes, bytearray, list, tuple)
+_CONTAINER_SEQUENCE_TYPES = (list, tuple)
+_FRAME_VALUE = 0
+_FRAME_LEAVE = 1
+_FRAME_ITER = 2
+_FRAME_MAP_ITER = 3
+_ITER_SENTINEL = object()
 _STR_FORMAT_SPEC_NUM_RE = re.compile(r"\d+")
 _HTML_ESCAPE_TABLE = str.maketrans(
     {
@@ -82,10 +90,10 @@ def _check_bounded_value(
 ) -> None:
     """Iteratively bound the formatted/repr size of a value pre-allocation.
 
-    Uses an explicit stack with an active-ancestor set so cyclic containers
-    never loop infinitely, shared non-cyclic sub-containers are counted each
-    time they appear in repr(), and deep nesting never hits Python's recursion
-    limit.
+    Uses an explicit stack of lazy iterator frames with an active-ancestor set
+    so stack memory stays O(nesting depth), cyclic containers never loop
+    infinitely, shared non-cyclic sub-containers are counted each time they
+    appear in repr(), and deep nesting never hits Python's recursion limit.
     """
     if budget < 0:
         raise SecurityError(
@@ -94,13 +102,27 @@ def _check_bounded_value(
 
     running = 0
     active_ancestors: set[int] = set()
-    # Stack entries: (is_exit_marker, obj_or_id, current_escape_factor)
-    stack: list[tuple[bool, Any, int]] = [(False, value, escape_factor)]
+    # Stack entries: (frame_kind, payload, current_escape_factor)
+    stack: list[tuple[int, Any, int]] = [(_FRAME_VALUE, value, escape_factor)]
 
     while stack:
-        is_exit, item, cur_factor = stack.pop()
-        if is_exit:
+        frame_kind, item, cur_factor = stack.pop()
+        if frame_kind == _FRAME_LEAVE:
             active_ancestors.discard(item)
+            continue
+        if frame_kind == _FRAME_ITER:
+            elem = next(item, _ITER_SENTINEL)
+            if elem is not _ITER_SENTINEL:
+                stack.append((_FRAME_ITER, item, cur_factor))
+                stack.append((_FRAME_VALUE, elem, cur_factor))
+            continue
+        if frame_kind == _FRAME_MAP_ITER:
+            pair = next(item, _ITER_SENTINEL)
+            if pair is not _ITER_SENTINEL:
+                k, v = pair
+                stack.append((_FRAME_MAP_ITER, item, cur_factor))
+                stack.append((_FRAME_VALUE, v, cur_factor))
+                stack.append((_FRAME_VALUE, k, cur_factor))
             continue
 
         if item is None or isinstance(item, bool):
@@ -156,9 +178,9 @@ def _check_bounded_value(
                     "Formatted output exceeds maximum allowed length."
                 )
             child_factor = max(cur_factor, 4)
-            stack.append((False, item.step, child_factor))
-            stack.append((False, item.stop, child_factor))
-            stack.append((False, item.start, child_factor))
+            stack.append((_FRAME_VALUE, item.step, child_factor))
+            stack.append((_FRAME_VALUE, item.stop, child_factor))
+            stack.append((_FRAME_VALUE, item.start, child_factor))
             continue
         elif isinstance(item, (list, tuple, set, frozenset, deque)):
             obj_id = id(item)
@@ -176,10 +198,8 @@ def _check_bounded_value(
                         "Formatted output exceeds maximum allowed length."
                     )
                 active_ancestors.add(obj_id)
-                stack.append((True, obj_id, 0))
-                child_factor = max(cur_factor, 4)
-                for elem in item:
-                    stack.append((False, elem, child_factor))
+                stack.append((_FRAME_LEAVE, obj_id, 0))
+                stack.append((_FRAME_ITER, iter(item), max(cur_factor, 4)))
                 continue
         elif isinstance(item, Mapping):
             obj_id = id(item)
@@ -197,11 +217,10 @@ def _check_bounded_value(
                         "Formatted output exceeds maximum allowed length."
                     )
                 active_ancestors.add(obj_id)
-                stack.append((True, obj_id, 0))
-                child_factor = max(cur_factor, 4)
-                for k, v in item.items():
-                    stack.append((False, v, child_factor))
-                    stack.append((False, k, child_factor))
+                stack.append((_FRAME_LEAVE, obj_id, 0))
+                stack.append(
+                    (_FRAME_MAP_ITER, iter(item.items()), max(cur_factor, 4))
+                )
                 continue
         elif isinstance(item, MappingView):
             obj_id = id(item)
@@ -219,17 +238,16 @@ def _check_bounded_value(
                         "Formatted output exceeds maximum allowed length."
                     )
                 active_ancestors.add(obj_id)
-                stack.append((True, obj_id, 0))
+                stack.append((_FRAME_LEAVE, obj_id, 0))
                 child_factor = max(cur_factor, 4)
                 # Non-builtin MappingView subclasses (e.g. KeysView/ValuesView/
                 # ItemsView) expose _mapping and render the entire underlying
                 # mapping in repr(). Builtin dict views iterate their entries.
                 underlying = getattr(item, "_mapping", None)
                 if underlying is not None:
-                    stack.append((False, underlying, child_factor))
+                    stack.append((_FRAME_VALUE, underlying, child_factor))
                 else:
-                    for elem in item:
-                        stack.append((False, elem, child_factor))
+                    stack.append((_FRAME_ITER, iter(item), child_factor))
                 continue
         elif isinstance(item, Collection):
             obj_id = id(item)
@@ -247,10 +265,8 @@ def _check_bounded_value(
                         "Formatted output exceeds maximum allowed length."
                     )
                 active_ancestors.add(obj_id)
-                stack.append((True, obj_id, 0))
-                child_factor = max(cur_factor, 4)
-                for elem in item:
-                    stack.append((False, elem, child_factor))
+                stack.append((_FRAME_LEAVE, obj_id, 0))
+                stack.append((_FRAME_ITER, iter(item), max(cur_factor, 4)))
                 continue
         elif isinstance(item, Namespace):
             obj_id = id(item)
@@ -264,9 +280,31 @@ def _check_bounded_value(
                     )
                 attrs = object.__getattribute__(item, "_Namespace__attrs")
                 active_ancestors.add(obj_id)
-                stack.append((True, obj_id, 0))
-                stack.append((False, attrs, max(cur_factor, 4)))
+                stack.append((_FRAME_LEAVE, obj_id, 0))
+                stack.append((_FRAME_VALUE, attrs, max(cur_factor, 4)))
                 continue
+        elif isinstance(item, BaseException):
+            obj_id = id(item)
+            if obj_id in active_ancestors:
+                running += 16
+            else:
+                running += 16
+                if running > budget:
+                    raise SecurityError(
+                        "Formatted output exceeds maximum allowed length."
+                    )
+                exc_vars = getattr(item, "__dict__", None)
+                if item.args or exc_vars:
+                    active_ancestors.add(obj_id)
+                    stack.append((_FRAME_LEAVE, obj_id, 0))
+                    child_factor = max(cur_factor, 4)
+                    if exc_vars:
+                        stack.append((_FRAME_VALUE, exc_vars, child_factor))
+                    if item.args:
+                        stack.append(
+                            (_FRAME_ITER, iter(item.args), child_factor)
+                        )
+                    continue
         elif not isinstance(
             item,
             (
@@ -320,12 +358,14 @@ def _check_bounded_value(
                     )
                 if obj_vars is not None or slot_vals:
                     active_ancestors.add(obj_id)
-                    stack.append((True, obj_id, 0))
+                    stack.append((_FRAME_LEAVE, obj_id, 0))
                     child_factor = max(cur_factor, 4)
                     if obj_vars is not None:
-                        stack.append((False, obj_vars, child_factor))
-                    for s_val in slot_vals:
-                        stack.append((False, s_val, child_factor))
+                        stack.append((_FRAME_VALUE, obj_vars, child_factor))
+                    if slot_vals:
+                        stack.append(
+                            (_FRAME_ITER, iter(slot_vals), child_factor)
+                        )
                     continue
         else:
             running += 16
@@ -982,8 +1022,13 @@ class _HardenedSandboxedEnvironment(SandboxedEnvironment):
                 seq, factor = right, left
 
             if seq is not None and factor is not None:
+                max_len = (
+                    MAX_CONTAINER_LENGTH
+                    if isinstance(seq, _CONTAINER_SEQUENCE_TYPES)
+                    else MAX_RENDERED_LENGTH
+                )
                 if factor > MAX_SEQUENCE_REPEAT or (
-                    factor > 0 and len(seq) * factor > MAX_RENDERED_LENGTH
+                    factor > 0 and len(seq) * factor > max_len
                 ):
                     raise SecurityError(
                         "Sequence repetition exceeds maximum allowed size."
@@ -992,7 +1037,13 @@ class _HardenedSandboxedEnvironment(SandboxedEnvironment):
             if isinstance(left, _SEQUENCE_TYPES) and isinstance(
                 right, _SEQUENCE_TYPES
             ):
-                if len(left) + len(right) > MAX_RENDERED_LENGTH:
+                max_len = (
+                    MAX_CONTAINER_LENGTH
+                    if isinstance(left, _CONTAINER_SEQUENCE_TYPES)
+                    and isinstance(right, _CONTAINER_SEQUENCE_TYPES)
+                    else MAX_RENDERED_LENGTH
+                )
+                if len(left) + len(right) > max_len:
                     raise SecurityError(
                         "Sequence concatenation exceeds maximum allowed size."
                     )
@@ -1111,6 +1162,29 @@ class _HardenedSandboxedEnvironment(SandboxedEnvironment):
                 wrapped_fmt = __self.wrap_str_format(__obj)
                 if wrapped_fmt is not None:
                     return wrapped_fmt(*args, **kwargs)
+        elif isinstance(owner, list) and isinstance(method_name, str):
+            if method_name in ("append", "insert"):
+                if len(owner) >= MAX_CONTAINER_LENGTH:
+                    raise SecurityError(
+                        "List length exceeds maximum allowed size."
+                    )
+            elif method_name == "extend" and args:
+                other = args[0]
+                if isinstance(other, Sized):
+                    if len(owner) + len(other) > MAX_CONTAINER_LENGTH:
+                        raise SecurityError(
+                            "List length exceeds maximum allowed size."
+                        )
+                elif isinstance(other, Iterable):
+                    remaining = MAX_CONTAINER_LENGTH - len(owner)
+                    buf: list[Any] = []
+                    for elem in other:
+                        if len(buf) >= remaining:
+                            raise SecurityError(
+                                "List length exceeds maximum allowed size."
+                            )
+                        buf.append(elem)
+                    args = (buf, *args[1:])
 
         result = super().call(__context, __obj, *args, **kwargs)
         if (

@@ -428,6 +428,18 @@ class TestJinja2DoSHardening:
             )
             == "array('i', [1, 2])"
         )
+        assert (
+            evaluate_expression(
+                '{{ "{0}".format(err) }}', {"err": ValueError("bad input")}
+            )
+            == "bad input"
+        )
+        assert (
+            evaluate_expression(
+                '{{ "{0!r}".format(err) }}', {"err": ValueError("bad input")}
+            )
+            == "ValueError('bad input')"
+        )
 
     def test_format_sandbox_dunder_and_cyclic_safety(self):
         from src.lib.expressions import _check_bounded_value, evaluate_expression
@@ -489,6 +501,11 @@ class TestJinja2DoSHardening:
             evaluate_expression('{{ "{0}".format(s) }}', {"s": cyclic_slot})
             == "_CyclicSlotted(...)"
         )
+
+        # Cyclic BaseException args never infinite-loop
+        cyclic_exc = ValueError()
+        cyclic_exc.args = (cyclic_exc,)
+        _check_bounded_value(cyclic_exc, 1_048_576)
 
         # Deep nesting never hits Python recursion limit in iterative size check
         deep: object = "ok"
@@ -941,6 +958,65 @@ class TestJinja2DoSHardening:
                 {"arr": array.array("B", [1] * 500_000)},
                 "Formatted output exceeds maximum allowed length",
             ),
+            # --- Recovery Pass 5: O(depth) lazy iterator frames & BaseException ---
+            (
+                "empty_ctx_list_340k",
+                "{% set c = [1] * 10000 %}{% set ns = namespace(x=[]) %}"
+                "{% for i in range(34) %}{% set ns.x = ns.x + c %}{% endfor %}"
+                '{{ "{0}".format(ns.x) | length }}',
+                {},
+                "Sequence concatenation exceeds maximum allowed size",
+            ),
+            (
+                "empty_ctx_list_extend_340k",
+                "{% set c = [1] * 10000 %}{% set x = [] %}"
+                "{% for i in range(34) %}{% set _ = x.extend(c) %}{% endfor %}"
+                '{{ "{0}".format(x) | length }}',
+                {},
+                "List length exceeds maximum allowed size",
+            ),
+            (
+                "array_B_349k",
+                '{{ "{0}".format(arr) | length }}',
+                {"arr": array.array("B", [1] * 349_000)},
+                "Formatted output exceeds maximum allowed length",
+            ),
+            (
+                "dict_170k_ints",
+                '{{ "{0}".format(d) | length }}',
+                {"d": {i: i for i in range(170_000)}},
+                "Formatted output exceeds maximum allowed length",
+            ),
+            (
+                "list_300k_ones",
+                '{{ "{0}".format(x) | length }}',
+                {"x": [1] * 300_000},
+                "Formatted output exceeds maximum allowed length",
+            ),
+            (
+                "array_i_300k",
+                '{{ "{0}".format(arr) | length }}',
+                {"arr": array.array("i", [1] * 300_000)},
+                "Formatted output exceeds maximum allowed length",
+            ),
+            (
+                "tuple_300k_ones",
+                '{{ "{0}".format(x) | length }}',
+                {"x": (1,) * 300_000},
+                "Formatted output exceeds maximum allowed length",
+            ),
+            (
+                "base_exception_in_list_2m",
+                '{{ "{0}".format(x) | length }}',
+                {"x": [ValueError("a" * 2_000_000)]},
+                "Formatted output exceeds maximum allowed length",
+            ),
+            (
+                "base_exception_repr_2m",
+                '{{ "{0!r}".format(x) | length }}',
+                {"x": ValueError("a" * 2_000_000)},
+                "Formatted output exceeds maximum allowed length",
+            ),
         ],
     )
     def test_format_pre_allocation_guards_tracemalloc(
@@ -978,6 +1054,55 @@ class TestJinja2DoSHardening:
 
         assert res == "800010"
         assert peak < peak_limit, f"peak {peak} bytes (>= {peak_limit})"
+
+    def test_large_allowed_containers_lazy_iterator_peak(self):
+        from src.lib.expressions import (
+            MAX_RENDERED_LENGTH,
+            _check_bounded_value,
+            evaluate_expression,
+        )
+
+        # _check_bounded_value stays O(depth) (< 64 KiB) for 200k-element array
+        arr200 = array.array("i", [1] * 200_000)
+        tracemalloc.start()
+        try:
+            _check_bounded_value(arr200, MAX_RENDERED_LENGTH)
+        finally:
+            _, check_peak = tracemalloc.get_traced_memory()
+            tracemalloc.stop()
+        assert check_peak < 64 * 1024, (
+            f"_check_bounded_value peaked at {check_peak} bytes"
+        )
+
+        # array_i_200k remains allowed; CPython array_repr itself allocates
+        # ~3.03 MiB via array_tolist(), far below the prior ~13.5 MiB stack peak.
+        tracemalloc.start()
+        try:
+            arr_res = evaluate_expression(
+                '{{ "{0}".format(arr) | length }}', {"arr": arr200}
+            )
+        finally:
+            _, arr_peak = tracemalloc.get_traced_memory()
+            tracemalloc.stop()
+        assert arr_res == "600012"
+        assert arr_peak < 4 * 1024 * 1024, (
+            f"array_i_200k peaked at {arr_peak} bytes"
+        )
+
+        # list_200k_ones remains allowed and stays well under 2 MiB end-to-end.
+        list200 = [1] * 200_000
+        tracemalloc.start()
+        try:
+            list_res = evaluate_expression(
+                '{{ "{0}".format(x) | length }}', {"x": list200}
+            )
+        finally:
+            _, list_peak = tracemalloc.get_traced_memory()
+            tracemalloc.stop()
+        assert list_res == "600000"
+        assert list_peak < 2 * 1024 * 1024, (
+            f"list_200k_ones peaked at {list_peak} bytes"
+        )
 
     def test_oversized_rendered_output_rejected(self):
         from src.lib.expressions import evaluate_expression

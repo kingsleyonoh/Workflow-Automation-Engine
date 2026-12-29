@@ -6,6 +6,7 @@ table, and triggers new workflow executions from webhook payloads.
 
 import hashlib
 import hmac
+import re
 import time
 import uuid
 from typing import Any
@@ -105,14 +106,14 @@ def validate_hmac_signature(
 
     signed_payload = body
     if timestamp_header is not None:
-        try:
-            ts = int(timestamp_header.strip())
-        except ValueError as exc:
+        raw_ts = timestamp_header.strip()
+        if not re.fullmatch(r"[0-9]+", raw_ts):
             raise AppError(
                 code="INVALID_SIGNATURE",
                 message="Invalid X-Webhook-Timestamp header.",
                 status_code=401,
-            ) from exc
+            )
+        ts = int(raw_ts)
 
         now = int(time.time())
         if abs(now - ts) > max_skew:

@@ -80,6 +80,7 @@ class TestJinja2DoSHardening:
         with pytest.raises(AppError) as exc_info:
             evaluate_expression(huge_template, {})
         assert exc_info.value.code == "EXPRESSION_ERROR"
+        assert "Template length" in exc_info.value.message
 
     def test_excessive_range_loop_blocked(self):
         from src.lib.expressions import evaluate_expression
@@ -88,6 +89,8 @@ class TestJinja2DoSHardening:
         with pytest.raises(AppError) as exc_info:
             evaluate_expression(tpl, {})
         assert exc_info.value.code == "EXPRESSION_ERROR"
+        assert "Unsafe expression blocked" in exc_info.value.message
+        assert "range() length" in exc_info.value.message
 
     def test_small_range_loop_still_allowed(self):
         from src.lib.expressions import evaluate_expression
@@ -101,11 +104,144 @@ class TestJinja2DoSHardening:
         with pytest.raises(AppError) as exc_info:
             evaluate_expression("{{ 'a' * 2000000 }}", {})
         assert exc_info.value.code == "EXPRESSION_ERROR"
+        assert "Unsafe expression blocked" in exc_info.value.message
+        assert "Sequence repetition" in exc_info.value.message
 
-    def test_small_string_repetition_still_allowed(self):
+    def test_call_binop_intercepts_literal_and_runtime_ops(self):
+        from src.lib import expressions
+
+        expressions._compile_template.cache_clear()
+        calls: list[str] = []
+        orig_call_binop = expressions._HardenedSandboxedEnvironment.call_binop
+
+        def _spy_call_binop(self, context, operator, left, right):
+            calls.append(operator)
+            return orig_call_binop(self, context, operator, left, right)
+
+        with patch.object(
+            expressions._HardenedSandboxedEnvironment,
+            "call_binop",
+            autospec=True,
+            side_effect=_spy_call_binop,
+        ):
+            assert expressions.evaluate_expression("{{ 'a' * 3 }}", {}) == "aaa"
+            assert expressions.evaluate_expression("{{ s + 'b' }}", {"s": "a"}) == "ab"
+            assert expressions.evaluate_expression("{{ '%s' % 'ok' }}", {}) == "ok"
+            assert expressions.evaluate_expression("{{ 2 ** 3 }}", {}) == "8"
+
+        assert "*" in calls
+        assert "+" in calls
+        assert "%" in calls
+        assert "**" in calls
+
+    @pytest.mark.parametrize(
+        ("tpl", "ctx", "expected_snippet"),
+        [
+            (
+                "{{ (('a' * 10000) * 10000) | length }}",
+                {},
+                "Sequence repetition",
+            ),
+            (
+                "{{ ((s * 5000) * 500) | length }}",
+                {"s": "a"},
+                "Sequence repetition",
+            ),
+            (
+                "{{ (500 * (5000 * s)) | length }}",
+                {"s": "a"},
+                "Sequence repetition",
+            ),
+            (
+                "{% set s = namespace(v='a') %}"
+                "{% for i in range(24) %}{% set s.v = s.v + s.v %}{% endfor %}"
+                "{{ s.v | length }}",
+                {},
+                "Sequence concatenation",
+            ),
+            (
+                "{% set s = namespace(v='a') %}"
+                "{% for i in range(24) %}{% set s.v = s.v ~ s.v %}{% endfor %}"
+                "{{ s.v | length }}",
+                {},
+                "Sequence concatenation",
+            ),
+            (
+                "{{ ('%10000000s' % 'a') | length }}",
+                {},
+                "Format string width",
+            ),
+            (
+                "{{ ('%*s' % (10000000, 'a')) | length }}",
+                {},
+                "Format string width",
+            ),
+            (
+                "{{ 9 ** 999999 }}",
+                {},
+                "Exponent",
+            ),
+            (
+                "{{ '%10000000s' | format('a') | length }}",
+                {},
+                "Format string width",
+            ),
+            (
+                "{{ (('a' * 2000) | replace('a', 'b' * 2500)) | length }}",
+                {},
+                "String replace",
+            ),
+            (
+                "{{ (range(1000) | list | join('a' * 5000)) | length }}",
+                {},
+                "Joined output",
+            ),
+            (
+                "{{ ('a' | center(5000000)) | length }}",
+                {},
+                "Center width",
+            ),
+            (
+                "{{ (('\\n' * 10000) | indent(1000, first=True, blank=True)) "
+                "| length }}",
+                {},
+                "Indent output",
+            ),
+            (
+                "{{ (('a' * 1000) | wordwrap(1, wrapstring='x' * 5000)) | length }}",
+                {},
+                "Wordwrap output",
+            ),
+            (
+                "{{ '{0:10000000}'.format('a') | length }}",
+                {},
+                "Format string width",
+            ),
+        ],
+    )
+    def test_binop_and_filter_amplification_bypasses_blocked(
+        self, tpl, ctx, expected_snippet
+    ):
+        from src.lib.expressions import evaluate_expression
+
+        with pytest.raises(AppError) as exc_info:
+            evaluate_expression(tpl, ctx)
+        assert exc_info.value.code == "EXPRESSION_ERROR"
+        assert "Unsafe expression blocked" in exc_info.value.message
+        assert expected_snippet in exc_info.value.message
+
+    def test_small_string_repetition_and_filters_still_allowed(self):
         from src.lib.expressions import evaluate_expression
 
         assert evaluate_expression("{{ 'ab' * 3 }}", {}) == "ababab"
+        assert evaluate_expression("{{ 'hi %s' | format('there') }}", {}) == "hi there"
+        assert evaluate_expression("{{ 'a-b' | replace('-', '_') }}", {}) == "a_b"
+        assert evaluate_expression("{{ ['x', 'y'] | join(',') }}", {}) == "x,y"
+        assert evaluate_expression("{{ 'a' | center(5) }}", {}) == "  a  "
+        assert evaluate_expression("{{ 'a\\nb' | indent(2) }}", {}) == "a\n  b"
+        assert evaluate_expression("{{ 'hello world' | wordwrap(5) }}", {}) == (
+            "hello\nworld"
+        )
 
     def test_oversized_rendered_output_rejected(self):
         from src.lib.expressions import evaluate_expression
@@ -114,6 +250,7 @@ class TestJinja2DoSHardening:
         with pytest.raises(AppError) as exc_info:
             evaluate_expression("{{ a }}{{ b }}", {"a": big, "b": big})
         assert exc_info.value.code == "EXPRESSION_ERROR"
+        assert "Rendered expression size" in exc_info.value.message
 
 
 class TestHttpErrorSecretScrubbing:
@@ -174,6 +311,60 @@ class TestHttpErrorSecretScrubbing:
                 {},
             )
         assert exc_info.value.code == "STEP_CONFIG_ERROR"
+
+    @pytest.mark.parametrize(
+        ("raw_url", "expected"),
+        [
+            (
+                "https://user:p@ss@api.example.com/hook?token=xyz",
+                "https://api.example.com/hook",
+            ),
+            (
+                "https://user:p@ss@api.example.com:8443/hook?token=xyz",
+                "https://api.example.com:8443/hook",
+            ),
+            (
+                "https://:onlypass@api.example.com/hook",
+                "https://api.example.com/hook",
+            ),
+            (
+                "http://user:pass@[::1]:8080/hook?k=1",
+                "http://[::1]:8080/hook",
+            ),
+        ],
+    )
+    def test_strip_url_query_removes_userinfo_and_preserves_ipv6(
+        self, raw_url, expected
+    ):
+        from src.steps.http import _strip_url_query
+
+        assert _strip_url_query(raw_url) == expected
+
+    async def test_connect_error_strips_userinfo_and_query(self):
+        from src.steps.http import HttpExecutor
+
+        executor = HttpExecutor()
+        secret_url = "https://user:p@ss@api.example.com/hook?token=xyz"
+
+        with (
+            patch(
+                "src.steps.http.validate_outbound_url",
+                new_callable=AsyncMock,
+                return_value=secret_url,
+            ),
+            respx.mock,
+        ):
+            respx.get(secret_url).mock(
+                side_effect=httpx.ConnectError(f"Failed connecting to {secret_url}")
+            )
+            with pytest.raises(AppError) as exc_info:
+                await executor.execute({"url": secret_url}, {})
+
+        assert exc_info.value.code == "HTTP_STEP_ERROR"
+        assert "p@ss" not in exc_info.value.message
+        assert "user:" not in exc_info.value.message
+        assert "token=xyz" not in exc_info.value.message
+        assert "https://api.example.com/hook" in exc_info.value.message
 
 
 class TestSubWorkflowHardening:
@@ -289,6 +480,26 @@ class TestWebhookReplayAndTimestampHMAC:
             validate_hmac_signature(secret, body, sig, require_timestamp=True)
         assert exc_info.value.code == "INVALID_SIGNATURE"
 
+    @pytest.mark.parametrize(
+        "bad_ts",
+        [
+            f"+{int(time.time())}",
+            f"{int(time.time()) // 1000}_{int(time.time()) % 1000:03d}",
+            "-100",
+            "",
+        ],
+    )
+    def test_non_strict_timestamp_format_rejected(self, bad_ts):
+        from src.triggers.webhook import validate_hmac_signature
+
+        secret = "top_secret"
+        body = b"{}"
+        sig = "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+        with pytest.raises(AppError) as exc_info:
+            validate_hmac_signature(secret, body, sig, timestamp_header=bad_ts)
+        assert exc_info.value.code == "INVALID_SIGNATURE"
+        assert exc_info.value.status_code == 401
+
     async def test_replay_override_merges_into_webhook_payload(self):
         from src.replay.service import replay_execution
 
@@ -365,6 +576,56 @@ class TestGlobalBodySizeLimitAndAuth:
             )
         assert resp.status_code == 400
         assert resp.json()["error"]["code"] == "INVALID_CONTENT_LENGTH"
+
+    @pytest.mark.parametrize(
+        "raw_headers",
+        [
+            [(b"content-length", b"10"), (b"content-length", b"9999")],
+            [(b"content-length", b"10"), (b"content-length", b"abc")],
+            [(b"content-length", b"1_0")],
+            [(b"content-length", b"+10")],
+            [(b"content-length", b"-1")],
+            [(b"content-length", b"")],
+        ],
+    )
+    async def test_duplicate_or_non_strict_content_length_returns_400(
+        self, raw_headers
+    ):
+        import json
+
+        from src.api.middleware.body_limit import BodySizeLimitMiddleware
+
+        downstream_called = False
+
+        async def _ok_app(scope, receive, send):
+            nonlocal downstream_called
+            downstream_called = True
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"ok"})
+
+        middleware = BodySizeLimitMiddleware(_ok_app)
+        sent: list[dict] = []
+
+        async def _receive():
+            return {"type": "http.request", "body": b"{}", "more_body": False}
+
+        async def _send(message):
+            sent.append(message)
+
+        scope = {
+            "type": "http",
+            "method": "POST",
+            "path": "/api/workflows",
+            "headers": raw_headers,
+        }
+        await middleware(scope, _receive, _send)
+
+        assert not downstream_called
+        start_msg = next(m for m in sent if m["type"] == "http.response.start")
+        body_msg = next(m for m in sent if m["type"] == "http.response.body")
+        assert start_msg["status"] == 400
+        payload = json.loads(body_msg["body"].decode("utf-8"))
+        assert payload["error"]["code"] == "INVALID_CONTENT_LENGTH"
 
     async def test_bearer_auth_and_key_rotation(
         self, patched_app, test_session_factory
@@ -510,6 +771,18 @@ class TestDynamicCronWiringAndLock:
                     assert upd_resp.status_code == 200
                     mock_remove.assert_awaited_with(wf_id)
 
+                    # Re-activating with empty trigger_config removes stale cron job
+                    mock_add.reset_mock()
+                    mock_remove.reset_mock()
+                    upd_empty_resp = await client.put(
+                        f"/api/workflows/{wf_id}",
+                        json={"is_active": True, "trigger_config": {}},
+                        headers={"X-API-Key": reg.api_key},
+                    )
+                    assert upd_empty_resp.status_code == 200
+                    mock_add.assert_not_awaited()
+                    mock_remove.assert_awaited_once_with(wf_id)
+
                     # Deleting removes cron job
                     del_resp = await client.delete(
                         f"/api/workflows/{wf_id}",
@@ -538,3 +811,118 @@ class TestDynamicCronWiringAndLock:
             await _execute_cron_workflow(wf_id, tenant_id)
 
         mock_start.assert_not_awaited()
+
+    async def test_sync_cron_lock_extends_ttl_for_600s_workflow_and_renews_by_token(
+        self, redis_client
+    ):
+        from src.db.models import Workflow
+        from src.triggers.cron import _execute_cron_workflow, _renew_cron_lock
+
+        wf_id = uuid.uuid4()
+        tenant_id = uuid.uuid4()
+        long_wf = Workflow(
+            id=wf_id,
+            tenant_id=tenant_id,
+            name="Long Refresh LOTL",
+            trigger_type="cron",
+            trigger_config={"cron_expression": "0 * * * *"},
+            steps=[
+                {
+                    "id": "refresh",
+                    "type": "http",
+                    "config": {
+                        "url": "https://api.example.com/refresh-lotl",
+                        "timeout_seconds": 600,
+                    },
+                }
+            ],
+            is_active=True,
+        )
+
+        observed_ttl: list[int] = []
+
+        async def _capture_ttl(*args, **kwargs):
+            ttl = await redis_client.ttl(f"cron:lock:{wf_id}")
+            observed_ttl.append(ttl)
+            return MagicMock()
+
+        mock_session = AsyncMock()
+        mock_res = MagicMock()
+        mock_res.scalar_one_or_none.return_value = long_wf
+        mock_session.execute.return_value = mock_res
+        mock_cm = AsyncMock()
+        mock_cm.__aenter__.return_value = mock_session
+        mock_cm.__aexit__.return_value = False
+
+        with (
+            patch("src.db.redis.get_redis", return_value=redis_client),
+            patch(
+                "src.db.postgres.async_session_factory",
+                return_value=mock_cm,
+            ),
+            patch(
+                "src.engine.orchestrator.start_execution",
+                side_effect=_capture_ttl,
+            ),
+            patch("src.triggers.cron.settings.async_execution_enabled", False),
+        ):
+            await _execute_cron_workflow(str(wf_id), str(tenant_id))
+
+        assert observed_ttl and observed_ttl[0] >= 630
+        # Lock must be released after sync execution finishes
+        assert await redis_client.get(f"cron:lock:{wf_id}") is None
+
+        # Verify Lua token-checked renewal rejects wrong tokens and extends right token
+        test_key = f"cron:lock:{uuid.uuid4()}"
+        await redis_client.set(test_key, "good-token", ex=20)
+        with patch("src.db.redis.get_redis", return_value=redis_client):
+            assert await _renew_cron_lock(test_key, "wrong-token", 700) is False
+            assert await redis_client.ttl(test_key) <= 20
+            assert await _renew_cron_lock(test_key, "good-token", 700) is True
+            assert await redis_client.ttl(test_key) > 650
+
+    async def test_async_cron_uses_tick_bucket_retains_on_success_releases_on_error(
+        self, redis_client
+    ):
+        from src.triggers.cron import _execute_cron_workflow
+
+        wf_id = str(uuid.uuid4())
+        tenant_id = str(uuid.uuid4())
+        fixed_now = 1_800_000_060  # exact minute boundary
+        expected_bucket_key = f"cron:lock:{wf_id}:{fixed_now // 60}"
+
+        with (
+            patch("src.db.redis.get_redis", return_value=redis_client),
+            patch("src.triggers.cron.settings.async_execution_enabled", True),
+            patch("src.triggers.cron.time.time", return_value=fixed_now),
+            patch(
+                "src.queue.tasks.dispatch_workflow", new_callable=AsyncMock
+            ) as mock_dispatch,
+        ):
+            # First replica dispatches and retains tick-bucket lock
+            await _execute_cron_workflow(wf_id, tenant_id)
+            mock_dispatch.assert_awaited_once()
+            assert await redis_client.get(expected_bucket_key) is not None
+            ttl = await redis_client.ttl(expected_bucket_key)
+            assert 0 < ttl <= 55
+
+            # Second replica in same minute bucket is deduplicated
+            await _execute_cron_workflow(wf_id, tenant_id)
+            mock_dispatch.assert_awaited_once()
+
+        # When dispatch_workflow raises before enqueueing, lock must be released
+        wf_fail_id = str(uuid.uuid4())
+        fail_bucket_key = f"cron:lock:{wf_fail_id}:{fixed_now // 60}"
+        with (
+            patch("src.db.redis.get_redis", return_value=redis_client),
+            patch("src.triggers.cron.settings.async_execution_enabled", True),
+            patch("src.triggers.cron.time.time", return_value=fixed_now),
+            patch(
+                "src.queue.tasks.dispatch_workflow",
+                new_callable=AsyncMock,
+                side_effect=RuntimeError("redis enqueue failed"),
+            ),
+        ):
+            await _execute_cron_workflow(wf_fail_id, tenant_id)
+
+        assert await redis_client.get(fail_bucket_key) is None

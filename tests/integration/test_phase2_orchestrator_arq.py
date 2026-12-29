@@ -221,6 +221,15 @@ class TestOrchestratorPhase2Reliability:
         assert execution.completed_at is not None
         assert "timed out" in (execution.error or "").lower()
 
+        step_res = await db_session.execute(
+            select(StepExecution).where(StepExecution.execution_id == execution.id)
+        )
+        steps = list(step_res.scalars().all())
+        assert len(steps) == 1
+        assert steps[0].status == "failed"
+        assert steps[0].completed_at is not None
+        assert "timed out" in (steps[0].error or "").lower()
+
 
 class TestArqTasksPhase2:
     """Real DB tests for execute_step and execute_workflow ARQ tasks."""

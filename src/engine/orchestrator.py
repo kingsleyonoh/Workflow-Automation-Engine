@@ -185,12 +185,20 @@ async def start_execution(
                 sub_workflow_calls=call_counter,
             )
     except TimeoutError:
+        timeout_error = f"Execution timed out after {int(effective_timeout)}s."
+        for step_exec in step_map.values():
+            await session.refresh(step_exec)
+            if step_exec.status == "running":
+                await transition_step(
+                    session,
+                    step_exec.id,
+                    "failed",
+                    error=timeout_error,
+                )
         await session.refresh(execution)
         if execution.status == "running":
             await transition_execution(session, execution.id, "failed")
-            execution.error = (
-                f"Execution timed out after {int(effective_timeout)}s."
-            )
+            execution.error = timeout_error
             session.add(execution)
             await session.flush()
         await record_execution_log(
@@ -198,7 +206,7 @@ async def start_execution(
             tenant_id=tenant_id,
             execution_id=execution.id,
             level="error",
-            message=f"Execution timed out after {int(effective_timeout)}s.",
+            message=timeout_error,
         )
         await publish_execution_event(
             execution.id,

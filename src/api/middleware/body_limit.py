@@ -31,44 +31,60 @@ class BodySizeLimitMiddleware:
 
         max_bytes = settings.max_payload_size
 
-        # Fast-path Content-Length validation
+        # Fast-path Content-Length validation across ALL Content-Length headers
+        parsed_lengths: set[int] = set()
         for header_name, header_val in scope.get("headers", ()):
-            if header_name.lower() == b"content-length":
-                try:
-                    content_length = int(header_val.decode("ascii").strip())
-                except (ValueError, UnicodeDecodeError):
-                    response = JSONResponse(
-                        status_code=400,
-                        content=create_error_response(
-                            code="INVALID_CONTENT_LENGTH",
-                            message="Invalid Content-Length header.",
-                        ),
-                    )
-                    await response(scope, receive, send)
-                    return
+            if header_name.lower() != b"content-length":
+                continue
+            try:
+                raw = header_val.decode("ascii").strip(" \t")
+            except UnicodeDecodeError:
+                response = JSONResponse(
+                    status_code=400,
+                    content=create_error_response(
+                        code="INVALID_CONTENT_LENGTH",
+                        message="Invalid Content-Length header.",
+                    ),
+                )
+                await response(scope, receive, send)
+                return
 
-                if content_length < 0:
-                    response = JSONResponse(
-                        status_code=400,
-                        content=create_error_response(
-                            code="INVALID_CONTENT_LENGTH",
-                            message="Invalid Content-Length header.",
-                        ),
-                    )
-                    await response(scope, receive, send)
-                    return
+            if not raw or not (raw.isascii() and raw.isdigit()):
+                response = JSONResponse(
+                    status_code=400,
+                    content=create_error_response(
+                        code="INVALID_CONTENT_LENGTH",
+                        message="Invalid Content-Length header.",
+                    ),
+                )
+                await response(scope, receive, send)
+                return
 
-                if content_length > max_bytes:
-                    response = JSONResponse(
-                        status_code=413,
-                        content=create_error_response(
-                            code="PAYLOAD_TOO_LARGE",
-                            message="Request payload exceeds maximum allowed size.",
-                        ),
-                    )
-                    await response(scope, receive, send)
-                    return
-                break
+            parsed_lengths.add(int(raw))
+
+        if len(parsed_lengths) > 1:
+            response = JSONResponse(
+                status_code=400,
+                content=create_error_response(
+                    code="INVALID_CONTENT_LENGTH",
+                    message="Conflicting Content-Length headers.",
+                ),
+            )
+            await response(scope, receive, send)
+            return
+
+        if parsed_lengths:
+            content_length = next(iter(parsed_lengths))
+            if content_length > max_bytes:
+                response = JSONResponse(
+                    status_code=413,
+                    content=create_error_response(
+                        code="PAYLOAD_TOO_LARGE",
+                        message="Request payload exceeds maximum allowed size.",
+                    ),
+                )
+                await response(scope, receive, send)
+                return
 
         bytes_received = 0
         response_started = False

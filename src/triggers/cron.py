@@ -5,6 +5,9 @@ parses their cron expressions, and schedules them with APScheduler.
 On workflow update/delete, dynamically updates the scheduler.
 """
 
+import asyncio
+import contextlib
+import time
 from datetime import UTC, datetime
 from typing import Any
 
@@ -118,36 +121,117 @@ end
 return 0
 """
 
+_RENEW_LOCK_LUA = """
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+    return redis.call('EXPIRE', KEYS[1], ARGV[2])
+end
+return 0
+"""
 
-async def _acquire_cron_lock(workflow_id: str) -> tuple[str | None, str | None]:
+
+def _compute_cron_lock_ttl(workflow: Workflow) -> int:
+    """Compute a Redis lock TTL covering the workflow's effective timeout."""
+    from src.engine.orchestrator import _compute_effective_timeout
+    from src.engine.parser import parse_workflow_definition
+
+    try:
+        parsed = parse_workflow_definition(
+            {
+                "name": workflow.name,
+                "trigger_type": workflow.trigger_type,
+                "steps": workflow.steps,
+            }
+        )
+        effective_timeout = _compute_effective_timeout(parsed)
+    except Exception:
+        effective_timeout = float(settings.execution_timeout_seconds)
+
+    return max(60, int(effective_timeout) + 30)
+
+
+async def _acquire_cron_lock(
+    workflow_id: str,
+    *,
+    ttl_seconds: int | None = None,
+    lock_key: str | None = None,
+) -> tuple[str | None, str | None]:
     """Acquire a best-effort Redis distributed lock for a cron tick.
 
     Returns ``(lock_key, token)`` when acquired, ``(None, None)`` when Redis
     is unreachable (fail-open so local crons still execute), or raises
-    ``_CronLockBusy`` if another replica already owns the tick.
+    ``_CronLockBusyError`` if another replica already owns the tick.
     """
     import secrets
 
-    lock_key = f"cron:lock:{workflow_id}"
+    resolved_key = lock_key or f"cron:lock:{workflow_id}"
+    resolved_ttl = (
+        ttl_seconds
+        if ttl_seconds is not None
+        else max(60, int(settings.execution_timeout_seconds) + 30)
+    )
     token = secrets.token_hex(12)
     try:
         from src.db.redis import get_redis
 
         redis = get_redis()
         acquired = await redis.set(
-            lock_key,
+            resolved_key,
             token,
             nx=True,
-            ex=_CRON_LOCK_TTL_SECONDS,
+            ex=resolved_ttl,
         )
         if not acquired:
             raise _CronLockBusyError(workflow_id)
-        return lock_key, token
+        return resolved_key, token
     except _CronLockBusyError:
         raise
     except Exception:
         logger.debug("cron_lock_redis_unavailable", workflow_id=workflow_id)
         return None, None
+
+
+async def _renew_cron_lock(
+    lock_key: str | None,
+    token: str | None,
+    ttl_seconds: int,
+) -> bool:
+    """Extend a held Redis cron lock only if the token still matches."""
+    if not lock_key or not token:
+        return False
+    try:
+        from src.db.redis import get_redis
+
+        redis = get_redis()
+        renewed = await redis.eval(
+            _RENEW_LOCK_LUA,
+            1,
+            lock_key,
+            token,
+            str(ttl_seconds),
+        )  # type: ignore[misc]
+        return bool(renewed)
+    except Exception:
+        logger.debug("cron_lock_renew_skipped", lock_key=lock_key)
+        return False
+
+
+async def _cron_lock_heartbeat(
+    lock_key: str,
+    token: str,
+    ttl_seconds: int,
+    interval_seconds: float | None = None,
+) -> None:
+    """Periodically renew a synchronous cron lock while execution is active."""
+    interval = (
+        interval_seconds
+        if interval_seconds is not None
+        else max(15.0, ttl_seconds / 3.0)
+    )
+    while True:
+        await asyncio.sleep(interval)
+        renewed = await _renew_cron_lock(lock_key, token, ttl_seconds)
+        if not renewed:
+            return
 
 
 async def _release_cron_lock(lock_key: str | None, token: str | None) -> None:
@@ -183,16 +267,22 @@ async def _execute_cron_workflow(workflow_id: str, tenant_id: str) -> None:
     from src.db.postgres import async_session_factory
     from src.engine.orchestrator import start_execution
 
-    try:
-        lock_key, lock_token = await _acquire_cron_lock(workflow_id)
-    except _CronLockBusyError:
-        logger.info("cron_execution_skipped_lock_busy", workflow_id=workflow_id)
-        return
-
     trigger_data = build_trigger_data()
 
-    try:
-        if settings.async_execution_enabled:
+    if settings.async_execution_enabled:
+        tick_bucket = int(time.time()) // 60
+        bucket_key = f"cron:lock:{workflow_id}:{tick_bucket}"
+        try:
+            lock_key, lock_token = await _acquire_cron_lock(
+                workflow_id,
+                ttl_seconds=_CRON_LOCK_TTL_SECONDS,
+                lock_key=bucket_key,
+            )
+        except _CronLockBusyError:
+            logger.info("cron_execution_skipped_lock_busy", workflow_id=workflow_id)
+            return
+
+        try:
             from src.queue.tasks import dispatch_workflow
 
             await dispatch_workflow(
@@ -205,8 +295,32 @@ async def _execute_cron_workflow(workflow_id: str, tenant_id: str) -> None:
                 workflow_id=workflow_id,
                 tenant_id=tenant_id,
             )
+            # Intentionally keep the tick-bucket lock until its TTL expires so
+            # another replica ticking later in the same minute does not enqueue
+            # a duplicate job.
+            return
+        except Exception:
+            logger.error(
+                "cron_execution_error",
+                workflow_id=workflow_id,
+                tenant_id=tenant_id,
+                exc_info=True,
+            )
+            await _release_cron_lock(lock_key, lock_token)
             return
 
+    initial_ttl = max(60, int(settings.execution_timeout_seconds) + 30)
+    try:
+        lock_key, lock_token = await _acquire_cron_lock(
+            workflow_id,
+            ttl_seconds=initial_ttl,
+        )
+    except _CronLockBusyError:
+        logger.info("cron_execution_skipped_lock_busy", workflow_id=workflow_id)
+        return
+
+    heartbeat_task: asyncio.Task[None] | None = None
+    try:
         async with async_session_factory() as session:
             stmt = select(Workflow).where(Workflow.id == uuid.UUID(workflow_id))
             result = await session.execute(stmt)
@@ -218,6 +332,14 @@ async def _execute_cron_workflow(workflow_id: str, tenant_id: str) -> None:
                     workflow_id=workflow_id,
                 )
                 return
+
+            lock_ttl = _compute_cron_lock_ttl(workflow)
+            if lock_key and lock_token:
+                if lock_ttl > initial_ttl:
+                    await _renew_cron_lock(lock_key, lock_token, lock_ttl)
+                heartbeat_task = asyncio.create_task(
+                    _cron_lock_heartbeat(lock_key, lock_token, lock_ttl)
+                )
 
             await start_execution(
                 session=session,
@@ -241,6 +363,10 @@ async def _execute_cron_workflow(workflow_id: str, tenant_id: str) -> None:
             exc_info=True,
         )
     finally:
+        if heartbeat_task is not None:
+            heartbeat_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await heartbeat_task
         await _release_cron_lock(lock_key, lock_token)
 
 
@@ -338,6 +464,7 @@ async def add_cron_job(workflow: Workflow) -> None:
 
     cron_expr = (workflow.trigger_config or {}).get("cron_expression", "")
     if not cron_expr:
+        await remove_cron_job(str(workflow.id))
         return
 
     try:

@@ -36,12 +36,19 @@ SENSITIVE_REDIRECT_HEADERS = frozenset(
 
 
 def _strip_url_query(url: str) -> str:
-    """Remove query string and fragment from a URL before logging or errors."""
+    """Remove userinfo, query string, and fragment before logging or errors."""
     try:
         parsed = urlparse(url)
-        return urlunparse((parsed.scheme, parsed.netloc, parsed.path, "", "", ""))
+        safe_netloc = parsed.netloc.rsplit("@", 1)[-1]
+        return urlunparse((parsed.scheme, safe_netloc, parsed.path, "", "", ""))
     except Exception:
-        return url.split("?", 1)[0]
+        base = url.split("?", 1)[0].split("#", 1)[0]
+        if "://" in base:
+            scheme, rest = base.split("://", 1)
+            authority, sep, path = rest.partition("/")
+            authority = authority.rsplit("@", 1)[-1]
+            return f"{scheme}://{authority}{sep}{path}"
+        return base
 
 
 def _same_origin(url_a: str, url_b: str) -> bool:

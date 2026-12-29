@@ -110,7 +110,8 @@ async def create_workflow(
         await session.commit()
         await session.refresh(workflow)
 
-    if workflow.trigger_type == "cron" and workflow.is_active:
+    has_cron_expr = bool((workflow.trigger_config or {}).get("cron_expression"))
+    if workflow.trigger_type == "cron" and workflow.is_active and has_cron_expr:
         await add_cron_job(workflow)
 
     logger.info(
@@ -290,7 +291,8 @@ async def update_workflow(
         await session.refresh(workflow)
 
     workflow_cache.invalidate(workflow.id)
-    if workflow.trigger_type == "cron" and workflow.is_active:
+    has_cron_expr = bool((workflow.trigger_config or {}).get("cron_expression"))
+    if workflow.trigger_type == "cron" and workflow.is_active and has_cron_expr:
         await add_cron_job(workflow)
     else:
         await remove_cron_job(str(workflow.id))

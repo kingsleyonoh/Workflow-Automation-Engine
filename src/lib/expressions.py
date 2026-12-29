@@ -11,7 +11,14 @@ jinja2.Environment.
 import re
 import types
 from collections import deque
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import (
+    Callable,
+    Collection,
+    Iterable,
+    Mapping,
+    MappingView,
+    Sequence,
+)
 from functools import lru_cache, update_wrapper
 from typing import Any
 
@@ -45,6 +52,24 @@ MAX_POW_BITS = 100_000
 
 _SEQUENCE_TYPES = (str, bytes, bytearray, list, tuple)
 _STR_FORMAT_SPEC_NUM_RE = re.compile(r"\d+")
+_HTML_ESCAPE_TABLE = str.maketrans(
+    {
+        "&": "&amp;",
+        ">": "&gt;",
+        "<": "&lt;",
+        "'": "&#39;",
+        '"': "&#34;",
+    }
+)
+
+
+def _escape_markup_str(value: Any) -> str:
+    """HTML-escape a value to plain str without an intermediate Markup copy."""
+    if type(value) is str:
+        return value.translate(_HTML_ESCAPE_TABLE)
+    if hasattr(value, "__html__"):
+        return str(value.__html__())
+    return str(value).translate(_HTML_ESCAPE_TABLE)
 
 
 def _check_bounded_value(
@@ -53,6 +78,7 @@ def _check_bounded_value(
     *,
     escape_factor: int = 1,
     raw_bytes: bool = False,
+    markup_escape: bool = False,
 ) -> None:
     """Iteratively bound the formatted/repr size of a value pre-allocation.
 
@@ -84,15 +110,32 @@ def _check_bounded_value(
             continue
         elif isinstance(item, str):
             if cur_factor > 1:
-                eff_factor = 4 if item.isascii() else 10
-                running += len(item) * eff_factor + 2
+                if markup_escape:
+                    # repr()/ascii() plus HTML escaping expands quotes/ampersands
+                    # up to 6x for ASCII (\' -> \&#39;) and non-ASCII escapes plus
+                    # Markup allocation overhead up to 12x.
+                    eff_factor = 6 if item.isascii() else 12
+                    running += len(item) * eff_factor + 10
+                else:
+                    eff_factor = 4 if item.isascii() else 10
+                    running += len(item) * eff_factor + 2
+            elif markup_escape and not isinstance(item, Markup):
+                html_extra = 4 * (
+                    item.count("<")
+                    + item.count(">")
+                    + item.count("&")
+                    + item.count('"')
+                    + item.count("'")
+                )
+                running += len(item) + html_extra
             else:
                 running += len(item)
         elif isinstance(item, (bytes, bytearray)):
             if cur_factor == 1 and raw_bytes:
                 running += len(item)
             else:
-                running += len(item) * max(cur_factor, 4) + 3
+                byte_factor = max(cur_factor, 6 if markup_escape else 4)
+                running += len(item) * byte_factor + (11 if markup_escape else 3)
         elif isinstance(item, int):
             running += item.bit_length() // 3 + 2
         elif isinstance(item, float):
@@ -106,6 +149,17 @@ def _check_bounded_value(
                 + item.step.bit_length() // 3
                 + 24
             )
+        elif isinstance(item, slice):
+            running += 12
+            if running > budget:
+                raise SecurityError(
+                    "Formatted output exceeds maximum allowed length."
+                )
+            child_factor = max(cur_factor, 4)
+            stack.append((False, item.step, child_factor))
+            stack.append((False, item.stop, child_factor))
+            stack.append((False, item.start, child_factor))
+            continue
         elif isinstance(item, (list, tuple, set, frozenset, deque)):
             obj_id = id(item)
             if obj_id in active_ancestors:
@@ -149,6 +203,55 @@ def _check_bounded_value(
                     stack.append((False, v, child_factor))
                     stack.append((False, k, child_factor))
                 continue
+        elif isinstance(item, MappingView):
+            obj_id = id(item)
+            if obj_id in active_ancestors:
+                running += 12
+            else:
+                count = len(item)
+                if count * 3 > budget - running:
+                    raise SecurityError(
+                        "Formatted output exceeds maximum allowed length."
+                    )
+                running += 14 + max(0, count - 1) * 2
+                if running > budget:
+                    raise SecurityError(
+                        "Formatted output exceeds maximum allowed length."
+                    )
+                active_ancestors.add(obj_id)
+                stack.append((True, obj_id, 0))
+                child_factor = max(cur_factor, 4)
+                # Non-builtin MappingView subclasses (e.g. KeysView/ValuesView/
+                # ItemsView) expose _mapping and render the entire underlying
+                # mapping in repr(). Builtin dict views iterate their entries.
+                underlying = getattr(item, "_mapping", None)
+                if underlying is not None:
+                    stack.append((False, underlying, child_factor))
+                else:
+                    for elem in item:
+                        stack.append((False, elem, child_factor))
+                continue
+        elif isinstance(item, Collection):
+            obj_id = id(item)
+            if obj_id in active_ancestors:
+                running += 12
+            else:
+                count = len(item)
+                if count * 3 > budget - running:
+                    raise SecurityError(
+                        "Formatted output exceeds maximum allowed length."
+                    )
+                running += 12 + max(0, count - 1) * 2
+                if running > budget:
+                    raise SecurityError(
+                        "Formatted output exceeds maximum allowed length."
+                    )
+                active_ancestors.add(obj_id)
+                stack.append((True, obj_id, 0))
+                child_factor = max(cur_factor, 4)
+                for elem in item:
+                    stack.append((False, elem, child_factor))
+                continue
         elif isinstance(item, Namespace):
             obj_id = id(item)
             if obj_id in active_ancestors:
@@ -175,23 +278,54 @@ def _check_bounded_value(
                 types.BuiltinMethodType,
             ),
         ):
-            try:
-                obj_vars = vars(item)
-            except TypeError:
+            obj_id = id(item)
+            if obj_id in active_ancestors:
                 running += 16
             else:
-                obj_id = id(item)
-                if obj_id in active_ancestors:
-                    running += 16
-                else:
-                    running += 16
-                    if running > budget:
-                        raise SecurityError(
-                            "Formatted output exceeds maximum allowed length."
-                        )
+                obj_vars: dict[str, Any] | None
+                try:
+                    obj_vars = vars(item)
+                except TypeError:
+                    obj_vars = None
+
+                slot_vals: list[Any] = []
+                for cls in type(item).__mro__:
+                    raw_slots = cls.__dict__.get("__slots__")
+                    if not raw_slots:
+                        continue
+                    slot_names = (
+                        (raw_slots,) if isinstance(raw_slots, str) else raw_slots
+                    )
+                    for slot in slot_names:
+                        if not isinstance(slot, str) or slot in (
+                            "__dict__",
+                            "__weakref__",
+                        ):
+                            continue
+                        if slot.startswith("__") and not slot.endswith("__"):
+                            cls_name = cls.__name__.lstrip("_")
+                            attr_name = f"_{cls_name}{slot}" if cls_name else slot
+                        else:
+                            attr_name = slot
+                        try:
+                            val_attr = getattr(item, attr_name)
+                        except AttributeError:
+                            continue
+                        slot_vals.append(val_attr)
+
+                running += 16
+                if running > budget:
+                    raise SecurityError(
+                        "Formatted output exceeds maximum allowed length."
+                    )
+                if obj_vars is not None or slot_vals:
                     active_ancestors.add(obj_id)
                     stack.append((True, obj_id, 0))
-                    stack.append((False, obj_vars, max(cur_factor, 4)))
+                    child_factor = max(cur_factor, 4)
+                    if obj_vars is not None:
+                        stack.append((False, obj_vars, child_factor))
+                    for s_val in slot_vals:
+                        stack.append((False, s_val, child_factor))
                     continue
         else:
             running += 16
@@ -402,25 +536,8 @@ def _bounded_printf_format(
             remaining,
             escape_factor=esc_factor,
             raw_bytes=is_bytes and conv in ("s", "b"),
+            markup_escape=is_markup,
         )
-
-        if (
-            is_markup
-            and isinstance(val, str)
-            and not isinstance(val, Markup)
-            and conv == "s"
-        ):
-            html_extra = 4 * (
-                val.count("<")
-                + val.count(">")
-                + val.count("&")
-                + val.count('"')
-                + val.count("'")
-            )
-            if len(val) + html_extra > remaining:
-                raise SecurityError(
-                    "Formatted output exceeds maximum allowed length."
-                )
 
         single_spec = (
             "%"
@@ -435,6 +552,16 @@ def _bounded_printf_format(
 
         if is_bytes:
             piece: Any = single_spec.encode("latin-1") % spec_tuple
+        elif markup_cls is Markup and single_spec == "%s":
+            piece = _escape_markup_str(val)
+        elif markup_cls is Markup and single_spec == "%r":
+            raw_piece = repr(val)
+            piece = _escape_markup_str(raw_piece)
+            del raw_piece
+        elif markup_cls is Markup and single_spec == "%a":
+            raw_piece = ascii(val)
+            piece = _escape_markup_str(raw_piece)
+            del raw_piece
         elif markup_cls is not None:
             piece = str(markup_cls(single_spec) % spec_tuple)
         else:
@@ -451,14 +578,14 @@ def _bounded_printf_format(
         raise TypeError("not all arguments converted during string formatting")
 
     if fmt_bytes is not None:
-        joined_bytes = b"".join(parts)
+        joined_bytes = parts[0] if len(parts) == 1 else b"".join(parts)
         return (
             bytearray(joined_bytes)
             if isinstance(fmt_bytes, bytearray)
             else joined_bytes
         )
 
-    joined_str = "".join(parts)
+    joined_str = parts[0] if len(parts) == 1 else "".join(parts)
     return markup_cls(joined_str) if markup_cls is not None else joined_str
 
 
@@ -540,7 +667,12 @@ class _BoundedSandboxedFormatter(SandboxedFormatter):
 
             remaining = MAX_RENDERED_LENGTH - total_len + 64
             esc_factor = 4 if conversion in ("r", "a") else 1
-            _check_bounded_value(obj, remaining, escape_factor=esc_factor)
+            _check_bounded_value(
+                obj,
+                remaining,
+                escape_factor=esc_factor,
+                markup_escape=is_escape_formatter,
+            )
 
             if (
                 isinstance(obj, int)
@@ -553,24 +685,6 @@ class _BoundedSandboxedFormatter(SandboxedFormatter):
                     "Formatted output exceeds maximum allowed length."
                 )
 
-            if (
-                is_escape_formatter
-                and isinstance(obj, str)
-                and not isinstance(obj, Markup)
-                and conversion in (None, "s")
-            ):
-                html_extra = 4 * (
-                    obj.count("<")
-                    + obj.count(">")
-                    + obj.count("&")
-                    + obj.count('"')
-                    + obj.count("'")
-                )
-                if len(obj) + html_extra > remaining:
-                    raise SecurityError(
-                        "Formatted output exceeds maximum allowed length."
-                    )
-
             obj = self.convert_field(obj, conversion)
             piece = self.format_field(obj, format_spec or "")
             total_len += len(piece)
@@ -580,11 +694,30 @@ class _BoundedSandboxedFormatter(SandboxedFormatter):
                 )
             parts.append(piece)
 
-        return "".join(parts), int(auto_index) if isinstance(auto_index, int) else 0
+        joined = parts[0] if len(parts) == 1 else "".join(parts)
+        return joined, int(auto_index) if isinstance(auto_index, int) else 0
 
 
 class _BoundedSandboxedEscapeFormatter(_BoundedSandboxedFormatter, EscapeFormatter):
     """Incremental EscapeFormatter preserving Markup escaping semantics."""
+
+    def format_field(self, value: Any, format_spec: str) -> str:
+        if hasattr(value, "__html_format__"):
+            rv: Any = value.__html_format__(format_spec)
+        elif hasattr(value, "__html__"):
+            if format_spec:
+                raise ValueError(
+                    f"Format specifier {format_spec} given, but {type(value)} "
+                    "does not define __html_format__. A class that defines "
+                    "__html__ must define __html_format__ to work with format "
+                    "specifiers."
+                )
+            rv = value.__html__()
+        else:
+            rv = super(EscapeFormatter, self).format_field(value, str(format_spec))
+        if self.escape == Markup.escape:
+            return _escape_markup_str(rv)
+        return str(self.escape(rv))
 
 
 def _check_replace_size(

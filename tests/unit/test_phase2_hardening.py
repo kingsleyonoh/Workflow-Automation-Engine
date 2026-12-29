@@ -10,12 +10,14 @@ Covers:
 - Dynamic cron scheduler CRUD wiring, cron_expression validation, and Redis lock
 """
 
+import array
 import hashlib
 import hmac
 import os
 import time
 import tracemalloc
 import uuid
+from collections.abc import ItemsView, KeysView, ValuesView
 from types import MappingProxyType
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -29,6 +31,36 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 from src.db.models import Tenant
 from src.lib.utils import AppError
+
+
+class _SlottedBox:
+    __slots__ = ("payload",)
+
+    def __init__(self, payload: object) -> None:
+        self.payload = payload
+
+    def __repr__(self) -> str:
+        return f"_SlottedBox({self.payload!r})"
+
+
+class _SingleSlotBox:
+    __slots__ = "payload"
+
+    def __init__(self, payload: object) -> None:
+        self.payload = payload
+
+    def __repr__(self) -> str:
+        return f"_SingleSlotBox({self.payload!r})"
+
+
+class _CyclicSlotted:
+    __slots__ = ("ref",)
+
+    def __init__(self) -> None:
+        self.ref: object = None
+
+    def __repr__(self) -> str:
+        return "_CyclicSlotted(...)"
 
 TEST_DATABASE_URL = os.getenv(
     "TEST_DATABASE_URL",
@@ -308,6 +340,94 @@ class TestJinja2DoSHardening:
             )
             == "<b>&lt;script&gt;</b>"
         )
+        # Recovery Pass 4: legitimate small views, Markup !r/!a/%r/%a, slice, slots
+        assert (
+            evaluate_expression(
+                '{{ "{0}".format({"a": 1}.keys()) }}',
+                {},
+            )
+            == "dict_keys(['a'])"
+        )
+        assert (
+            evaluate_expression(
+                '{{ "{0}".format({"a": 1}.values()) }}',
+                {},
+            )
+            == "dict_values([1])"
+        )
+        assert (
+            evaluate_expression(
+                '{{ "{0}".format({"a": 1}.items()) }}',
+                {},
+            )
+            == "dict_items([('a', 1)])"
+        )
+        small_mp = MappingProxyType({"k": "v"})
+        assert (
+            evaluate_expression('{{ "{0}".format(m.values()) }}', {"m": small_mp})
+            == "dict_values(['v'])"
+        )
+        assert (
+            evaluate_expression('{{ "{0}".format(v) }}', {"v": KeysView(small_mp)})
+            == "KeysView(mappingproxy({'k': 'v'}))"
+        )
+        assert (
+            evaluate_expression('{{ "{0}".format(v) }}', {"v": ValuesView(small_mp)})
+            == "ValuesView(mappingproxy({'k': 'v'}))"
+        )
+        assert (
+            evaluate_expression('{{ "{0}".format(v) }}', {"v": ItemsView(small_mp)})
+            == "ItemsView(mappingproxy({'k': 'v'}))"
+        )
+        assert (
+            evaluate_expression(
+                "{{ tpl.format(val) }}",
+                {"tpl": Markup("{0!r}"), "val": "<tag>"},
+            )
+            == "&#39;&lt;tag&gt;&#39;"
+        )
+        assert (
+            evaluate_expression(
+                "{{ tpl % val }}",
+                {"tpl": Markup("%r"), "val": "<tag>"},
+            )
+            == "&#39;&lt;tag&gt;&#39;"
+        )
+        assert (
+            evaluate_expression(
+                "{{ tpl % val }}",
+                {"tpl": Markup("%a"), "val": "caf\u00e9"},
+            )
+            == "&#39;caf\\xe9&#39;"
+        )
+        assert (
+            evaluate_expression(
+                "{{ tpl % val }}",
+                {"tpl": Markup("<b>%s</b>"), "val": Markup("<i>ok</i>")},
+            )
+            == "<b><i>ok</i></b>"
+        )
+        assert (
+            evaluate_expression(
+                "{{ tpl.format(val) }}",
+                {"tpl": Markup("<b>{0}</b>"), "val": Markup("<i>ok</i>")},
+            )
+            == "<b><i>ok</i></b>"
+        )
+        assert (
+            evaluate_expression('{{ "{0}".format(s) }}', {"s": slice(1, 10, 2)})
+            == "slice(1, 10, 2)"
+        )
+        assert (
+            evaluate_expression('{{ "{0}".format(b) }}', {"b": _SlottedBox("ok")})
+            == "_SlottedBox('ok')"
+        )
+        assert (
+            evaluate_expression(
+                '{{ "{0}".format(arr) }}', {"arr": array.array("i", [1, 2])}
+            )
+            == "array('i', [1, 2])"
+        )
 
     def test_format_sandbox_dunder_and_cyclic_safety(self):
         from src.lib.expressions import _check_bounded_value, evaluate_expression
@@ -349,6 +469,25 @@ class TestJinja2DoSHardening:
         assert (
             evaluate_expression('{{ "%s" % (x,) }}', {"x": cyclic_dict})
             == "{'self': {...}}"
+        )
+
+        # Cyclic dict views and cyclic slotted objects never infinite-loop
+        assert (
+            evaluate_expression(
+                '{{ "{0}".format(x.values()) }}', {"x": cyclic_dict}
+            )
+            == "dict_values([{'self': {...}}])"
+        )
+        cyclic_view_dict: dict = {}
+        cyclic_view = ValuesView(cyclic_view_dict)
+        cyclic_view_dict["view"] = cyclic_view
+        _check_bounded_value(cyclic_view, 1_048_576)
+
+        cyclic_slot = _CyclicSlotted()
+        cyclic_slot.ref = cyclic_slot
+        assert (
+            evaluate_expression('{{ "{0}".format(s) }}', {"s": cyclic_slot})
+            == "_CyclicSlotted(...)"
         )
 
         # Deep nesting never hits Python recursion limit in iterative size check
@@ -622,6 +761,186 @@ class TestJinja2DoSHardening:
                 {},
                 "Formatted output exceeds maximum allowed length",
             ),
+            # --- Recovery Pass 4: MappingView / slice / Collection / slots ---
+            (
+                "dict_values_format_empty_ctx",
+                '{% set s = "a" * 9999 %}{% set d = {} %}'
+                "{% for i in range(1000) %}{% set _ = d.update({i: s}) %}{% endfor %}"
+                '{{ "{0}".format(d.values()) | length }}',
+                {},
+                "Formatted output exceeds maximum allowed length",
+            ),
+            (
+                "dict_keys_format_empty_ctx",
+                '{% set s = "a" * 9999 %}{% set d = {} %}'
+                "{% for i in range(1000) %}{% set _ = d.update({(i, s): 1}) %}"
+                "{% endfor %}"
+                '{{ "{0}".format(d.keys()) | length }}',
+                {},
+                "Formatted output exceeds maximum allowed length",
+            ),
+            (
+                "dict_items_format_empty_ctx",
+                '{% set s = "a" * 9999 %}{% set d = {} %}'
+                "{% for i in range(1000) %}{% set _ = d.update({i: s}) %}{% endfor %}"
+                '{{ "{0}".format(d.items()) | length }}',
+                {},
+                "Formatted output exceeds maximum allowed length",
+            ),
+            (
+                "dict_values_format_map_empty_ctx",
+                '{% set s = "a" * 9999 %}{% set d = {} %}'
+                "{% for i in range(1000) %}{% set _ = d.update({i: s}) %}{% endfor %}"
+                '{{ "{v}".format_map({"v": d.values()}) | length }}',
+                {},
+                "Formatted output exceeds maximum allowed length",
+            ),
+            (
+                "dict_values_pct_empty_ctx",
+                '{% set s = "a" * 9999 %}{% set d = {} %}'
+                "{% for i in range(1000) %}{% set _ = d.update({i: s}) %}{% endfor %}"
+                '{{ ("%s" % (d.values(),)) | length }}',
+                {},
+                "Formatted output exceeds maximum allowed length",
+            ),
+            (
+                "dict_values_filter_empty_ctx",
+                '{% set s = "a" * 9999 %}{% set d = {} %}'
+                "{% for i in range(1000) %}{% set _ = d.update({i: s}) %}{% endfor %}"
+                '{{ ("%s" | format(d.values())) | length }}',
+                {},
+                "Formatted output exceeds maximum allowed length",
+            ),
+            (
+                "dict_values_indirect_ref_empty_ctx",
+                '{% set s = "a" * 9999 %}{% set d = {} %}'
+                "{% for i in range(1000) %}{% set _ = d.update({i: s}) %}{% endfor %}"
+                '{% set f = "{0}".format %}{{ f(d.values()) | length }}',
+                {},
+                "Formatted output exceeds maximum allowed length",
+            ),
+            (
+                "dict_values_inside_list_empty_ctx",
+                '{% set s = "a" * 9999 %}{% set d = {} %}'
+                "{% for i in range(1000) %}{% set _ = d.update({i: s}) %}{% endfor %}"
+                '{{ "{0}".format([d.values()]) | length }}',
+                {},
+                "Formatted output exceeds maximum allowed length",
+            ),
+            (
+                "dict_values_shared_list_dag_empty_ctx",
+                '{% set s = "a" * 2000 %}{% set d = {} %}'
+                "{% for i in range(50) %}{% set _ = d.update({i: s}) %}{% endfor %}"
+                '{% set v = d.values() %}{{ "{0}".format([v] * 100) | length }}',
+                {},
+                "Formatted output exceeds maximum allowed length",
+            ),
+            (
+                "markup_dict_values_400x9999_lt",
+                '{% set s = "<" * 9999 %}{% set d = {} %}'
+                "{% for i in range(400) %}{% set _ = d.update({i: s}) %}{% endfor %}"
+                "{{ tpl.format(d.values()) | length }}",
+                {"tpl": Markup("{0}")},
+                "Formatted output exceeds maximum allowed length",
+            ),
+            (
+                "mapping_proxy_values_300x10k",
+                '{{ "{0}".format(mp.values()) | length }}',
+                {"mp": MappingProxyType({i: "a" * 10_000 for i in range(300)})},
+                "Formatted output exceeds maximum allowed length",
+            ),
+            (
+                "mapping_view_keysview_underscore_mapping",
+                '{{ "{0}".format(kv) | length }}',
+                {"kv": KeysView(MappingProxyType({0: "a" * 300_000}))},
+                "Formatted output exceeds maximum allowed length",
+            ),
+            (
+                "dict_keys_nul_100x5000",
+                '{{ "{0}".format(d.keys()) | length }}',
+                {"d": {f"{'\x00' * 5000}{i}": 1 for i in range(100)}},
+                "Formatted output exceeds maximum allowed length",
+            ),
+            (
+                "dict_values_nul_100x5000",
+                '{{ "{0}".format(d.values()) | length }}',
+                {"d": {i: "\x00" * 5000 for i in range(100)}},
+                "Formatted output exceeds maximum allowed length",
+            ),
+            # --- Recovery Pass 4: Markup HTML escape expansion on !r/!a/%r/%a ---
+            (
+                "markup_fmt_repr_apos_260k",
+                "{{ tpl.format(val) | length }}",
+                {"tpl": Markup("{0!r}"), "val": "'" * 260_000},
+                "Formatted output exceeds maximum allowed length",
+            ),
+            (
+                "markup_pct_repr_apos_260k",
+                "{{ (tpl % val) | length }}",
+                {"tpl": Markup("%r"), "val": "'" * 260_000},
+                "Formatted output exceeds maximum allowed length",
+            ),
+            (
+                "markup_filter_repr_apos_260k",
+                "{{ (tpl | format(val)) | length }}",
+                {"tpl": Markup("%r"), "val": "'" * 260_000},
+                "Formatted output exceeds maximum allowed length",
+            ),
+            (
+                "markup_fmt_list_apos_250k",
+                "{{ tpl.format([val]) | length }}",
+                {"tpl": Markup("{0}"), "val": "'" * 250_000},
+                "Formatted output exceeds maximum allowed length",
+            ),
+            (
+                "markup_pct_ascii_u10ffff_100k",
+                "{{ (tpl % val) | length }}",
+                {"tpl": Markup("%a"), "val": "\U0010ffff" * 100_000},
+                "Formatted output exceeds maximum allowed length",
+            ),
+            (
+                "markup_pct_repr_lt_260k",
+                "{{ (tpl % val) | length }}",
+                {"tpl": Markup("%r"), "val": "<" * 260_000},
+                "Formatted output exceeds maximum allowed length",
+            ),
+            (
+                "markup_fmt_bytes_apos_260k",
+                "{{ tpl.format(val) | length }}",
+                {"tpl": Markup("{0}"), "val": b"'" * 260_000},
+                "Formatted output exceeds maximum allowed length",
+            ),
+            (
+                "markup_pct_bytes_apos_260k",
+                "{{ (tpl % val) | length }}",
+                {"tpl": Markup("%r"), "val": b"'" * 260_000},
+                "Formatted output exceeds maximum allowed length",
+            ),
+            # --- Recovery Pass 4: Slotted objects, slice, generic Collection ---
+            (
+                "slotted_obj_tuple_slots",
+                '{{ "{0}".format(s) | length }}',
+                {"s": _SlottedBox(["a" * 10_000] * 100)},
+                "Formatted output exceeds maximum allowed length",
+            ),
+            (
+                "slotted_obj_single_str_slot",
+                '{{ "{0}".format(s) | length }}',
+                {"s": _SingleSlotBox("a" * 300_000)},
+                "Formatted output exceeds maximum allowed length",
+            ),
+            (
+                "slice_obj_huge_bounds",
+                '{{ "{0}".format(sl) | length }}',
+                {"sl": slice("a" * 200_000, "b" * 200_000, "c" * 200_000)},
+                "Formatted output exceeds maximum allowed length",
+            ),
+            (
+                "array_collection_huge",
+                '{{ "{0}".format(arr) | length }}',
+                {"arr": array.array("B", [1] * 500_000)},
+                "Formatted output exceeds maximum allowed length",
+            ),
         ],
     )
     def test_format_pre_allocation_guards_tracemalloc(
@@ -644,6 +963,21 @@ class TestJinja2DoSHardening:
         assert peak < peak_limit, (
             f"{case_id} allocated peak {peak} bytes (>= {peak_limit})"
         )
+
+    def test_markup_near_boundary_ascii_stays_under_2mib(self):
+        from src.lib.expressions import evaluate_expression
+
+        peak_limit = 2 * 1024 * 1024
+        ctx = {"tpl": Markup("%a"), "val": "\U0010ffff" * 80_000}
+        tracemalloc.start()
+        try:
+            res = evaluate_expression("{{ (tpl % val) | length }}", ctx)
+        finally:
+            _, peak = tracemalloc.get_traced_memory()
+            tracemalloc.stop()
+
+        assert res == "800010"
+        assert peak < peak_limit, f"peak {peak} bytes (>= {peak_limit})"
 
     def test_oversized_rendered_output_rejected(self):
         from src.lib.expressions import evaluate_expression

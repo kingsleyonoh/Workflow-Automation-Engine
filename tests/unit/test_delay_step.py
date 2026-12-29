@@ -4,6 +4,8 @@ Tests the DelayExecutor that pauses execution for a configured
 number of seconds, with validation for max and min bounds.
 """
 
+from unittest.mock import AsyncMock, patch
+
 import pytest
 
 from src.lib.utils import AppError
@@ -36,14 +38,20 @@ class TestDelayExecutorHappyPath:
         assert isinstance(result["delayed_seconds"], (int, float))
 
     async def test_integer_seconds_accepted(self):
-        """Delay step accepts integer seconds."""
+        """Delay step accepts integer seconds and sleeps for the configured duration."""
         from src.steps.delay import DelayExecutor
 
-        DelayExecutor()
-        # Just verify it doesn't raise - use very short delay
-        # (actual 1s would be too slow for tests, so just check validation)
-        # For a real 1s delay test, we'd mock asyncio.sleep
-        # Here we test config validation passes
+        executor = DelayExecutor()
+        config = {"seconds": 2}
+        context = {"trigger": {"payload": {}}, "steps": {}}
+
+        with patch(
+            "src.steps.delay.asyncio.sleep", new_callable=AsyncMock
+        ) as mock_sleep:
+            result = await executor.execute(config, context)
+
+        mock_sleep.assert_awaited_once_with(2)
+        assert result == {"delayed_seconds": 2}
 
 
 class TestDelayExecutorValidation:
@@ -98,15 +106,33 @@ class TestDelayExecutorValidation:
         assert exc_info.value.code == "STEP_CONFIG_ERROR"
 
     async def test_max_delay_accepted(self):
-        """Delay step accepts exactly 3600 seconds (validation only)."""
+        """Delay step accepts exactly 3600 seconds and passes it to sleep."""
         from src.steps.delay import DelayExecutor
 
-        DelayExecutor()
-        # We can't actually wait 3600s in a test, but validate it
-        # won't raise a config error. We'll mock the sleep.
-        # This would take an hour to actually run; we only test
-        # that config validation passes by verifying no STEP_CONFIG_ERROR
-        # The actual sleep will be tested with short durations
+        executor = DelayExecutor()
+        config = {"seconds": 3600}
+        context = {"trigger": {"payload": {}}, "steps": {}}
+
+        with patch(
+            "src.steps.delay.asyncio.sleep", new_callable=AsyncMock
+        ) as mock_sleep:
+            result = await executor.execute(config, context)
+
+        mock_sleep.assert_awaited_once_with(3600)
+        assert result == {"delayed_seconds": 3600}
+
+    @pytest.mark.parametrize("bad_seconds", [True, False, float("nan"), float("inf")])
+    async def test_bool_and_non_finite_seconds_rejected(self, bad_seconds):
+        """Delay step rejects booleans, NaN, and infinity."""
+        from src.steps.delay import DelayExecutor
+
+        executor = DelayExecutor()
+        config = {"seconds": bad_seconds}
+        context = {"trigger": {"payload": {}}, "steps": {}}
+
+        with pytest.raises(AppError) as exc_info:
+            await executor.execute(config, context)
+        assert exc_info.value.code == "STEP_CONFIG_ERROR"
 
     async def test_non_numeric_seconds_raises(self):
         """Delay step raises error when seconds is not a number."""

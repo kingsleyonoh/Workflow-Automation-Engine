@@ -23,6 +23,7 @@ logger = get_logger(__name__)
 # More specific prefixes MUST appear before shorter prefixes.
 ROUTE_LIMITS: list[tuple[str, str, int]] = [
     ("POST", "/api/tenants/register", 5),
+    ("POST", "/api/tenants/me/rotate-key", 5),
     ("POST", "/api/workflows/", 30),
     ("POST", "/api/workflows", 20),
     ("PUT", "/api/workflows/", 20),

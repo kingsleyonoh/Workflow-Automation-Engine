@@ -1,8 +1,9 @@
 """API key validation middleware for FastAPI.
 
-Extracts the X-API-Key header, validates it via the tenant service,
-and injects TenantContext into request.state.tenant. Public paths
-(health, docs, webhooks, registration) are exempt.
+Extracts credentials from X-API-Key (primary) or Authorization: Bearer
+(compatible fallback), validates via the tenant service, and injects
+TenantContext into request.state.tenant. Public paths (health, docs,
+webhooks, registration) are exempt.
 """
 
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
@@ -62,7 +63,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
         if self._is_public_path(path):
             return await call_next(request)
 
-        api_key = request.headers.get("X-API-Key", "")
+        api_key = self._extract_api_key(request)
 
         if not api_key:
             return JSONResponse(
@@ -97,6 +98,20 @@ class AuthMiddleware(BaseHTTPMiddleware):
             )
 
         return await call_next(request)
+
+    @staticmethod
+    def _extract_api_key(request: Request) -> str:
+        """Extract API key from X-API-Key or Authorization: Bearer header."""
+        api_key = request.headers.get("X-API-Key", "").strip()
+        if api_key:
+            return api_key
+
+        auth_header = request.headers.get("Authorization", "").strip()
+        if auth_header:
+            scheme, _, token = auth_header.partition(" ")
+            if scheme.lower() == "bearer" and token.strip():
+                return token.strip()
+        return ""
 
     @staticmethod
     def _is_public_path(path: str) -> bool:

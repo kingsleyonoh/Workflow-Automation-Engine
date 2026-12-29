@@ -72,6 +72,21 @@ class SubWorkflowExecutor(BaseStepExecutor):
                 status_code=400,
             )
 
+        # Enforce total sub-workflow invocation cap per root execution
+        call_counter = context.get("_sub_workflow_calls")
+        if not isinstance(call_counter, list) or len(call_counter) != 1:
+            call_counter = [0]
+        if call_counter[0] >= settings.max_sub_workflow_calls:
+            raise AppError(
+                code="MAX_SUB_WORKFLOW_CALLS_EXCEEDED",
+                message=(
+                    f"Sub-workflow invocation limit "
+                    f"({settings.max_sub_workflow_calls}) exceeded."
+                ),
+                status_code=400,
+            )
+        call_counter[0] += 1
+
         workflow_id = uuid.UUID(config["workflow_id"])
         tenant_id = uuid.UUID(context["_tenant_id"])
         session: AsyncSession = context["_session"]
@@ -118,11 +133,18 @@ class SubWorkflowExecutor(BaseStepExecutor):
             trigger_data=trigger_data,
             tenant_id=tenant_id,
             depth=current_depth + 1,
+            sub_workflow_calls=call_counter,
         )
+
+        # Strip internal underscore-prefixed metadata before exposing child context
+        raw_context = execution.context or {}
+        sanitized_context = {
+            k: v for k, v in raw_context.items() if not str(k).startswith("_")
+        }
 
         return {
             "status": execution.status,
-            "context": execution.context or {},
+            "context": sanitized_context,
         }
 
 

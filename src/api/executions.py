@@ -35,7 +35,7 @@ from src.api.execution_models import (
 from src.config import settings
 from src.db.models import Execution, ExecutionLog
 from src.db.postgres import async_session_factory
-from src.engine.orchestrator import start_execution
+from src.engine.orchestrator import publish_execution_event, start_execution
 from src.engine.state import transition_execution, transition_step
 from src.lib.logger import get_logger
 from src.lib.utils import AppError
@@ -262,6 +262,12 @@ async def cancel_execution(
 
         await session.commit()
 
+    await publish_execution_event(
+        execution_id,
+        "execution_cancelled",
+        {"status": "cancelled"},
+    )
+
     logger.info(
         "execution_cancelled",
         execution_id=str(execution_id),
@@ -433,12 +439,24 @@ async def stream_execution(
             }
             yield f"data: {json.dumps(event)}\n\n"
 
+            terminal_events = {
+                "execution_completed",
+                "execution_failed",
+                "execution_cancelled",
+            }
             while True:
                 msg = await pubsub.get_message(
                     ignore_subscribe_messages=True, timeout=1.0
                 )
                 if msg and msg["type"] == "message":
-                    yield f"data: {msg['data']}\n\n"
+                    raw_data = msg["data"]
+                    yield f"data: {raw_data}\n\n"
+                    try:
+                        parsed_msg = json.loads(raw_data)
+                        if parsed_msg.get("type") in terminal_events:
+                            break
+                    except (ValueError, TypeError, AttributeError):
+                        pass
 
                 # Check if client disconnected
                 if await request.is_disconnected():

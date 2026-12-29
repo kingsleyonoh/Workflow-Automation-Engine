@@ -93,17 +93,23 @@ async def receive_webhook(
                 ),
             )
 
-    # Read raw body for HMAC validation
-    body = await request.body()
-
-    if len(body) > settings.max_payload_size:
-        return JSONResponse(
-            status_code=413,
-            content=create_error_response(
-                code="PAYLOAD_TOO_LARGE",
-                message="Request payload exceeds maximum allowed size.",
-            ),
-        )
+    # Stream raw body with bounded byte cap for chunked transfer safety
+    chunks: list[bytes] = []
+    total_bytes = 0
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        total_bytes += len(chunk)
+        if total_bytes > settings.max_payload_size:
+            return JSONResponse(
+                status_code=413,
+                content=create_error_response(
+                    code="PAYLOAD_TOO_LARGE",
+                    message="Request payload exceeds maximum allowed size.",
+                ),
+            )
+        chunks.append(chunk)
+    body = b"".join(chunks)
 
     # Parse payload
     try:
@@ -157,8 +163,14 @@ async def receive_webhook(
         # Validate HMAC if secret is set
         if workflow.webhook_secret:
             signature = request.headers.get("x-hub-signature-256")
+            timestamp = request.headers.get("x-webhook-timestamp")
             try:
-                validate_hmac_signature(workflow.webhook_secret, body, signature)
+                validate_hmac_signature(
+                    workflow.webhook_secret,
+                    body,
+                    signature,
+                    timestamp_header=timestamp,
+                )
             except AppError as exc:
                 await log_webhook_delivery(
                     session=session,

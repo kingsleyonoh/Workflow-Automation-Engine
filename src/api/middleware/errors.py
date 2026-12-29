@@ -32,7 +32,7 @@ async def app_error_handler(
         code=exc.code,
         message=exc.message,
         status_code=exc.status_code,
-        path=str(request.url),
+        path=request.url.path,
         method=request.method,
     )
     return JSONResponse(
@@ -76,7 +76,7 @@ async def http_exception_handler(
         code=error_code,
         status_code=exc.status_code,
         detail=str(exc.detail),
-        path=str(request.url),
+        path=request.url.path,
         method=request.method,
     )
     return JSONResponse(
@@ -108,7 +108,7 @@ async def unhandled_exception_handler(
         "unhandled_exception",
         exc_type=type(exc).__name__,
         exc_message=str(exc),
-        path=str(request.url),
+        path=request.url.path,
         method=request.method,
         exc_info=True,
     )

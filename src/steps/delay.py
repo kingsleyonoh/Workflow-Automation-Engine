@@ -5,6 +5,7 @@ Validates that seconds is positive and does not exceed 3600 (1 hour).
 """
 
 import asyncio
+import math
 from typing import Any
 
 from src.lib.logger import get_logger
@@ -48,10 +49,15 @@ class DelayExecutor(BaseStepExecutor):
 
         seconds = config["seconds"]
 
-        if not isinstance(seconds, (int, float)):
+        if (
+            isinstance(seconds, bool)
+            or not isinstance(seconds, (int, float))
+            or math.isnan(seconds)
+            or math.isinf(seconds)
+        ):
             raise AppError(
                 code="STEP_CONFIG_ERROR",
-                message="Delay step 'seconds' must be a number.",
+                message="Delay step 'seconds' must be a finite number.",
                 status_code=400,
             )
 

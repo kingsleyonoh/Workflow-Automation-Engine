@@ -40,11 +40,15 @@ class Settings(BaseSettings):
     http_step_timeout: int = 30
     max_response_body_size: int = 1_048_576
     max_sub_workflow_depth: int = 3
+    max_sub_workflow_calls: int = 50
     http_allowed_internal_hosts: str = ""
+    async_execution_enabled: bool = False
 
     # Webhooks
     max_payload_size: int = 1_048_576
     webhook_replay_enabled: bool = True
+    webhook_timestamp_tolerance_seconds: int = 300
+    require_webhook_timestamp: bool = False
 
     # Scheduler
     cron_timezone: str = "UTC"

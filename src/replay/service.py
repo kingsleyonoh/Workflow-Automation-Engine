@@ -85,12 +85,26 @@ async def replay_execution(
             status_code=400,
         )
 
-    # Merge trigger data with overrides
+    # Merge trigger data with overrides (supports both manual 'data' and
+    # webhook 'payload' trigger shapes)
     trigger_data = dict(original.trigger_data) if original.trigger_data else {}
     if override_data:
-        data_section = dict(trigger_data.get("data", {}))
-        data_section.update(override_data)
-        trigger_data["data"] = data_section
+        if "payload" in trigger_data and "data" not in trigger_data:
+            payload_section = (
+                dict(trigger_data["payload"])
+                if isinstance(trigger_data.get("payload"), dict)
+                else {}
+            )
+            payload_section.update(override_data)
+            trigger_data["payload"] = payload_section
+        else:
+            data_section = (
+                dict(trigger_data["data"])
+                if isinstance(trigger_data.get("data"), dict)
+                else {}
+            )
+            data_section.update(override_data)
+            trigger_data["data"] = data_section
 
     logger.info(
         "replay_execution",

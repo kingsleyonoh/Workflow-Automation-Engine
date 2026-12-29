@@ -1,7 +1,8 @@
-"""Tenant API routes for registration and profile access.
+"""Tenant API routes for registration, profile access, and key rotation.
 
 POST /api/tenants/register — public tenant registration (guarded by config).
 GET /api/tenants/me — authenticated tenant profile endpoint.
+POST /api/tenants/me/rotate-key — rotate authenticated tenant's API key.
 """
 
 from fastapi import APIRouter, Request
@@ -11,7 +12,7 @@ from src.db.postgres import async_session_factory
 from src.lib.logger import get_logger
 from src.lib.utils import AppError
 from src.tenants.models import TenantCreate, TenantResponse, TenantWithKey
-from src.tenants.service import register_tenant
+from src.tenants.service import register_tenant, rotate_tenant_api_key
 
 logger = get_logger(__name__)
 
@@ -84,3 +85,25 @@ async def get_current_tenant(request: Request) -> TenantResponse:
         is_active=tenant.is_active,
         created_at=tenant.created_at,
     )
+
+
+@router.post("/me/rotate-key", response_model=TenantWithKey)
+async def rotate_current_tenant_key(request: Request) -> TenantWithKey:
+    """Rotate the authenticated tenant's API key and return the new key once.
+
+    Immediately invalidates the previous API key upon commit.
+    """
+    tenant_ctx = request.state.tenant
+
+    async with async_session_factory() as session:
+        rotated = await rotate_tenant_api_key(
+            tenant_id=tenant_ctx.id,
+            session=session,
+        )
+        await session.commit()
+
+    logger.info(
+        "tenant_key_rotated_via_api",
+        tenant_id=str(rotated.id),
+    )
+    return rotated

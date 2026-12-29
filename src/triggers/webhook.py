@@ -6,12 +6,14 @@ table, and triggers new workflow executions from webhook payloads.
 
 import hashlib
 import hmac
+import time
 import uuid
 from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.config import settings
 from src.db.models import WebhookDelivery, Workflow
 from src.lib.logger import get_logger
 from src.lib.utils import AppError
@@ -53,16 +55,28 @@ def validate_hmac_signature(
     secret: str,
     body: bytes,
     signature_header: str | None,
+    timestamp_header: str | None = None,
+    *,
+    require_timestamp: bool | None = None,
+    tolerance_seconds: int | None = None,
 ) -> None:
     """Validate HMAC-SHA256 signature from X-Hub-Signature-256 header.
+
+    Supports both legacy body-only signatures (``sha256=HMAC(secret, body)``)
+    and replay-protected timestamped signatures when ``X-Webhook-Timestamp``
+    is provided (``sha256=HMAC(secret, f"{ts}." + body)``).
 
     Args:
         secret: The webhook secret for HMAC computation.
         body: The raw request body bytes.
         signature_header: The X-Hub-Signature-256 header value.
+        timestamp_header: Optional X-Webhook-Timestamp Unix epoch header.
+        require_timestamp: Override settings.require_webhook_timestamp.
+        tolerance_seconds: Override settings.webhook_timestamp_tolerance_seconds.
 
     Raises:
-        AppError: INVALID_SIGNATURE (401) if signature is missing or invalid.
+        AppError: INVALID_SIGNATURE (401) if signature or timestamp is missing,
+                  stale, or invalid.
     """
     if not signature_header:
         raise AppError(
@@ -71,7 +85,47 @@ def validate_hmac_signature(
             status_code=401,
         )
 
-    expected = hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
+    must_require_ts = (
+        settings.require_webhook_timestamp
+        if require_timestamp is None
+        else require_timestamp
+    )
+    max_skew = (
+        settings.webhook_timestamp_tolerance_seconds
+        if tolerance_seconds is None
+        else tolerance_seconds
+    )
+
+    if must_require_ts and not timestamp_header:
+        raise AppError(
+            code="INVALID_SIGNATURE",
+            message="Missing X-Webhook-Timestamp header.",
+            status_code=401,
+        )
+
+    signed_payload = body
+    if timestamp_header is not None:
+        try:
+            ts = int(timestamp_header.strip())
+        except ValueError as exc:
+            raise AppError(
+                code="INVALID_SIGNATURE",
+                message="Invalid X-Webhook-Timestamp header.",
+                status_code=401,
+            ) from exc
+
+        now = int(time.time())
+        if abs(now - ts) > max_skew:
+            raise AppError(
+                code="INVALID_SIGNATURE",
+                message="Webhook timestamp outside allowed tolerance window.",
+                status_code=401,
+            )
+        signed_payload = f"{ts}.".encode() + body
+
+    expected = hmac.new(
+        secret.encode("utf-8"), signed_payload, hashlib.sha256
+    ).hexdigest()
     expected_sig = f"sha256={expected}"
 
     if not hmac.compare_digest(signature_header, expected_sig):

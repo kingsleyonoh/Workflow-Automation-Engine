@@ -109,11 +109,70 @@ def build_trigger_data() -> dict[str, Any]:
     }
 
 
+_CRON_LOCK_TTL_SECONDS = 55
+
+_RELEASE_LOCK_LUA = """
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+    return redis.call('DEL', KEYS[1])
+end
+return 0
+"""
+
+
+async def _acquire_cron_lock(workflow_id: str) -> tuple[str | None, str | None]:
+    """Acquire a best-effort Redis distributed lock for a cron tick.
+
+    Returns ``(lock_key, token)`` when acquired, ``(None, None)`` when Redis
+    is unreachable (fail-open so local crons still execute), or raises
+    ``_CronLockBusy`` if another replica already owns the tick.
+    """
+    import secrets
+
+    lock_key = f"cron:lock:{workflow_id}"
+    token = secrets.token_hex(12)
+    try:
+        from src.db.redis import get_redis
+
+        redis = get_redis()
+        acquired = await redis.set(
+            lock_key,
+            token,
+            nx=True,
+            ex=_CRON_LOCK_TTL_SECONDS,
+        )
+        if not acquired:
+            raise _CronLockBusyError(workflow_id)
+        return lock_key, token
+    except _CronLockBusyError:
+        raise
+    except Exception:
+        logger.debug("cron_lock_redis_unavailable", workflow_id=workflow_id)
+        return None, None
+
+
+async def _release_cron_lock(lock_key: str | None, token: str | None) -> None:
+    """Release a previously acquired Redis cron lock."""
+    if not lock_key or not token:
+        return
+    try:
+        from src.db.redis import get_redis
+
+        redis = get_redis()
+        await redis.eval(_RELEASE_LOCK_LUA, 1, lock_key, token)  # type: ignore[misc]
+    except Exception:
+        logger.debug("cron_lock_release_skipped", lock_key=lock_key)
+
+
+class _CronLockBusyError(Exception):
+    """Internal signal that another instance is already running this cron tick."""
+
+
 async def _execute_cron_workflow(workflow_id: str, tenant_id: str) -> None:
     """Execute a cron-triggered workflow.
 
-    Called by APScheduler on each cron tick. Creates a new execution
-    via the orchestrator.
+    Called by APScheduler on each cron tick. Uses a distributed Redis lock
+    to prevent overlapping or multi-replica duplicate runs, then delegates
+    to the orchestrator (or arq worker when async_execution_enabled is True).
 
     Args:
         workflow_id: UUID string of the workflow to execute.
@@ -124,9 +183,30 @@ async def _execute_cron_workflow(workflow_id: str, tenant_id: str) -> None:
     from src.db.postgres import async_session_factory
     from src.engine.orchestrator import start_execution
 
+    try:
+        lock_key, lock_token = await _acquire_cron_lock(workflow_id)
+    except _CronLockBusyError:
+        logger.info("cron_execution_skipped_lock_busy", workflow_id=workflow_id)
+        return
+
     trigger_data = build_trigger_data()
 
     try:
+        if settings.async_execution_enabled:
+            from src.queue.tasks import dispatch_workflow
+
+            await dispatch_workflow(
+                workflow_id=workflow_id,
+                tenant_id=tenant_id,
+                trigger_data=trigger_data,
+            )
+            logger.info(
+                "cron_execution_dispatched",
+                workflow_id=workflow_id,
+                tenant_id=tenant_id,
+            )
+            return
+
         async with async_session_factory() as session:
             stmt = select(Workflow).where(Workflow.id == uuid.UUID(workflow_id))
             result = await session.execute(stmt)
@@ -160,6 +240,8 @@ async def _execute_cron_workflow(workflow_id: str, tenant_id: str) -> None:
             tenant_id=tenant_id,
             exc_info=True,
         )
+    finally:
+        await _release_cron_lock(lock_key, lock_token)
 
 
 def get_scheduler() -> AsyncIOScheduler | None:
@@ -207,6 +289,8 @@ async def start_scheduler() -> AsyncIOScheduler:
                 args=[str(wf.id), str(wf.tenant_id)],
                 id=f"cron_{wf.id}",
                 replace_existing=True,
+                max_instances=1,
+                coalesce=True,
             )
             logger.info(
                 "cron_job_scheduled",
@@ -265,6 +349,8 @@ async def add_cron_job(workflow: Workflow) -> None:
             args=[str(workflow.id), str(workflow.tenant_id)],
             id=f"cron_{workflow.id}",
             replace_existing=True,
+            max_instances=1,
+            coalesce=True,
         )
         logger.info(
             "cron_job_added",

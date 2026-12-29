@@ -9,8 +9,9 @@ jinja2.Environment.
 """
 
 import re
-import string
-from collections.abc import Callable, Iterable, Mapping
+import types
+from collections import deque
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from functools import lru_cache, update_wrapper
 from typing import Any
 
@@ -18,6 +19,7 @@ from jinja2 import (
     StrictUndefined,
     Template,
     TemplateSyntaxError,
+    Undefined,
     UndefinedError,
     nodes,
     pass_environment,
@@ -25,8 +27,9 @@ from jinja2 import (
 )
 from jinja2.compiler import CodeGenerator, Frame
 from jinja2.filters import make_attrgetter
-from jinja2.sandbox import SandboxedEnvironment, SecurityError
-from markupsafe import Markup
+from jinja2.sandbox import SandboxedEnvironment, SandboxedFormatter, SecurityError
+from jinja2.utils import Namespace
+from markupsafe import EscapeFormatter, Markup, soft_str
 
 from src.lib.logger import get_logger
 from src.lib.utils import AppError
@@ -42,18 +45,161 @@ MAX_POW_BITS = 100_000
 
 _SEQUENCE_TYPES = (str, bytes, bytearray, list, tuple)
 _STR_FORMAT_SPEC_NUM_RE = re.compile(r"\d+")
-_STR_FORMAT_PREC_RE = re.compile(r"\.(\d+)")
 
 
-def _estimate_value_length(value: Any) -> int:
-    """Return a cheap O(1) lower-bound length estimate without calling str()."""
-    if isinstance(value, (str, bytes, bytearray)):
-        return len(value)
-    if isinstance(value, int) and not isinstance(value, bool):
-        return value.bit_length() // 3 + 1
-    if isinstance(value, (list, tuple, dict, set)):
-        return max(2, len(value))
-    return 0
+def _check_bounded_value(
+    value: Any,
+    budget: int,
+    *,
+    escape_factor: int = 1,
+    raw_bytes: bool = False,
+) -> None:
+    """Iteratively bound the formatted/repr size of a value pre-allocation.
+
+    Uses an explicit stack with an active-ancestor set so cyclic containers
+    never loop infinitely, shared non-cyclic sub-containers are counted each
+    time they appear in repr(), and deep nesting never hits Python's recursion
+    limit.
+    """
+    if budget < 0:
+        raise SecurityError(
+            "Formatted output exceeds maximum allowed length."
+        )
+
+    running = 0
+    active_ancestors: set[int] = set()
+    # Stack entries: (is_exit_marker, obj_or_id, current_escape_factor)
+    stack: list[tuple[bool, Any, int]] = [(False, value, escape_factor)]
+
+    while stack:
+        is_exit, item, cur_factor = stack.pop()
+        if is_exit:
+            active_ancestors.discard(item)
+            continue
+
+        if item is None or isinstance(item, bool):
+            running += 5
+        elif isinstance(item, Undefined):
+            # Allow Jinja2's normal formatting to raise UndefinedError/SecurityError.
+            continue
+        elif isinstance(item, str):
+            if cur_factor > 1:
+                eff_factor = 4 if item.isascii() else 10
+                running += len(item) * eff_factor + 2
+            else:
+                running += len(item)
+        elif isinstance(item, (bytes, bytearray)):
+            if cur_factor == 1 and raw_bytes:
+                running += len(item)
+            else:
+                running += len(item) * max(cur_factor, 4) + 3
+        elif isinstance(item, int):
+            running += item.bit_length() // 3 + 2
+        elif isinstance(item, float):
+            running += 24
+        elif isinstance(item, complex):
+            running += 50
+        elif isinstance(item, range):
+            running += (
+                item.start.bit_length() // 3
+                + item.stop.bit_length() // 3
+                + item.step.bit_length() // 3
+                + 24
+            )
+        elif isinstance(item, (list, tuple, set, frozenset, deque)):
+            obj_id = id(item)
+            if obj_id in active_ancestors:
+                running += 5
+            else:
+                count = len(item)
+                if count * 3 > budget - running:
+                    raise SecurityError(
+                        "Formatted output exceeds maximum allowed length."
+                    )
+                running += 2 + max(0, count - 1) * 2
+                if running > budget:
+                    raise SecurityError(
+                        "Formatted output exceeds maximum allowed length."
+                    )
+                active_ancestors.add(obj_id)
+                stack.append((True, obj_id, 0))
+                child_factor = max(cur_factor, 4)
+                for elem in item:
+                    stack.append((False, elem, child_factor))
+                continue
+        elif isinstance(item, Mapping):
+            obj_id = id(item)
+            if obj_id in active_ancestors:
+                running += 5
+            else:
+                count = len(item)
+                if count * 6 > budget - running:
+                    raise SecurityError(
+                        "Formatted output exceeds maximum allowed length."
+                    )
+                running += 2 + max(0, count - 1) * 2 + count * 2
+                if running > budget:
+                    raise SecurityError(
+                        "Formatted output exceeds maximum allowed length."
+                    )
+                active_ancestors.add(obj_id)
+                stack.append((True, obj_id, 0))
+                child_factor = max(cur_factor, 4)
+                for k, v in item.items():
+                    stack.append((False, v, child_factor))
+                    stack.append((False, k, child_factor))
+                continue
+        elif isinstance(item, Namespace):
+            obj_id = id(item)
+            if obj_id in active_ancestors:
+                running += 16
+            else:
+                running += 12
+                if running > budget:
+                    raise SecurityError(
+                        "Formatted output exceeds maximum allowed length."
+                    )
+                attrs = object.__getattribute__(item, "_Namespace__attrs")
+                active_ancestors.add(obj_id)
+                stack.append((True, obj_id, 0))
+                stack.append((False, attrs, max(cur_factor, 4)))
+                continue
+        elif not isinstance(
+            item,
+            (
+                type,
+                types.ModuleType,
+                types.FunctionType,
+                types.MethodType,
+                types.BuiltinFunctionType,
+                types.BuiltinMethodType,
+            ),
+        ):
+            try:
+                obj_vars = vars(item)
+            except TypeError:
+                running += 16
+            else:
+                obj_id = id(item)
+                if obj_id in active_ancestors:
+                    running += 16
+                else:
+                    running += 16
+                    if running > budget:
+                        raise SecurityError(
+                            "Formatted output exceeds maximum allowed length."
+                        )
+                    active_ancestors.add(obj_id)
+                    stack.append((True, obj_id, 0))
+                    stack.append((False, obj_vars, max(cur_factor, 4)))
+                    continue
+        else:
+            running += 16
+
+        if running > budget:
+            raise SecurityError(
+                "Formatted output exceeds maximum allowed length."
+            )
 
 
 def _bounded_range(*args: int) -> range:
@@ -66,50 +212,64 @@ def _bounded_range(*args: int) -> range:
     return r
 
 
-def _validate_printf_format(
+def _bounded_printf_format(
     fmt: str | bytes | bytearray,
     args: Any,
-) -> None:
-    """Reject printf-style format strings with excessive widths or output."""
-    fmt_str = (
-        fmt.decode("latin-1") if isinstance(fmt, (bytes, bytearray)) else str(fmt)
+) -> str | bytes | bytearray:
+    """Incrementally format printf-style strings with strict running length bounds."""
+    fmt_bytes: bytes | bytearray | None = (
+        fmt if isinstance(fmt, (bytes, bytearray)) else None
     )
+    is_bytes = fmt_bytes is not None
+    markup_cls: type[Markup] | None = type(fmt) if isinstance(fmt, Markup) else None
+    is_markup = markup_cls is not None
+    fmt_str = fmt_bytes.decode("latin-1") if fmt_bytes is not None else str(fmt)
+
     pos_args: tuple[Any, ...] = args if isinstance(args, tuple) else (args,)
     mapping: Mapping[Any, Any] | None = args if isinstance(args, Mapping) else None
 
-    total_width = 0
-    total_output = 0
+    used_mapping = False
     arg_idx = 0
+    total_len = 0
+    parts: list[Any] = []
     i = 0
     n = len(fmt_str)
 
     while i < n:
         pct = fmt_str.find("%", i)
         if pct == -1:
-            total_output += n - i
-            if total_output > MAX_RENDERED_LENGTH:
+            chunk: Any = bytes(fmt_bytes[i:]) if fmt_bytes is not None else fmt_str[i:]
+            total_len += n - i
+            if total_len > MAX_RENDERED_LENGTH:
                 raise SecurityError(
-                    "Formatted output exceeds maximum allowed size."
+                    "Formatted output exceeds maximum allowed length."
                 )
+            parts.append(chunk)
             break
 
-        total_output += pct - i
-        if total_output > MAX_RENDERED_LENGTH:
-            raise SecurityError(
-                "Formatted output exceeds maximum allowed size."
+        if pct > i:
+            chunk = (
+                bytes(fmt_bytes[i:pct]) if fmt_bytes is not None else fmt_str[i:pct]
             )
+            total_len += pct - i
+            if total_len > MAX_RENDERED_LENGTH:
+                raise SecurityError(
+                    "Formatted output exceeds maximum allowed length."
+                )
+            parts.append(chunk)
 
         i = pct + 1
         if i >= n:
-            break
+            raise ValueError("incomplete format")
 
         # Escaped literal "%%" consumes no arguments.
         if fmt_str[i] == "%":
-            total_output += 1
-            if total_output > MAX_RENDERED_LENGTH:
+            total_len += 1
+            if total_len > MAX_RENDERED_LENGTH:
                 raise SecurityError(
-                    "Formatted output exceeds maximum allowed size."
+                    "Formatted output exceeds maximum allowed length."
                 )
+            parts.append(b"%" if is_bytes else "%")
             i += 1
             continue
 
@@ -125,11 +285,14 @@ def _validate_printf_format(
                     depth -= 1
                 i += 1
             if depth != 0:
-                break
+                raise ValueError("incomplete format key")
             mapping_key = fmt_str[key_start : i - 1]
+            used_mapping = True
 
+        flags_start = i
         while i < n and fmt_str[i] in "#0- +":
             i += 1
+        flags = fmt_str[flags_start:i]
 
         width_token: str | None = None
         if i < n and fmt_str[i] == "*":
@@ -154,15 +317,17 @@ def _validate_printf_format(
                     i += 1
                 prec_token = fmt_str[p_start:i]
 
+        len_mod = ""
         if i < n and fmt_str[i] in "hlL":
+            len_mod = fmt_str[i]
             i += 1
 
         if i >= n:
-            break
+            raise ValueError("incomplete format")
         conv = fmt_str[i]
         i += 1
 
-        w_val = 0
+        single_spec_args: list[Any] = []
         if width_token == "*":
             if mapping_key is not None or arg_idx >= len(pos_args):
                 raise SecurityError(
@@ -175,28 +340,18 @@ def _validate_printf_format(
                     "Format string width must be an integer."
                 )
             w_val = abs(int(raw_w))
-            if w_val > MAX_RENDERED_LENGTH:
+            if w_val > MAX_RENDERED_LENGTH or total_len + w_val > MAX_RENDERED_LENGTH:
                 raise SecurityError(
                     "Format string width exceeds maximum allowed size."
                 )
-            total_width += w_val
-            if total_width > MAX_RENDERED_LENGTH:
-                raise SecurityError(
-                    "Format string width exceeds maximum allowed size."
-                )
+            single_spec_args.append(raw_w)
         elif width_token is not None:
             w_val = int(width_token)
-            if w_val > MAX_RENDERED_LENGTH:
-                raise SecurityError(
-                    "Format string width exceeds maximum allowed size."
-                )
-            total_width += w_val
-            if total_width > MAX_RENDERED_LENGTH:
+            if w_val > MAX_RENDERED_LENGTH or total_len + w_val > MAX_RENDERED_LENGTH:
                 raise SecurityError(
                     "Format string width exceeds maximum allowed size."
                 )
 
-        p_val: int | None = None
         if prec_token == "*":
             if mapping_key is not None or arg_idx >= len(pos_args):
                 raise SecurityError(
@@ -209,115 +364,227 @@ def _validate_printf_format(
                     "Format string precision must be an integer."
                 )
             p_val = abs(int(raw_p))
-            if p_val > MAX_RENDERED_LENGTH:
+            if p_val > MAX_RENDERED_LENGTH or (
+                conv not in ("s", "r", "a", "b")
+                and total_len + p_val > MAX_RENDERED_LENGTH
+            ):
                 raise SecurityError(
                     "Format string precision exceeds maximum allowed size."
                 )
-            total_width += p_val
-            if total_width > MAX_RENDERED_LENGTH:
-                raise SecurityError(
-                    "Format string width exceeds maximum allowed size."
-                )
+            single_spec_args.append(raw_p)
         elif prec_token is not None:
             p_val = int(prec_token) if prec_token else 0
-            if p_val > MAX_RENDERED_LENGTH:
+            if p_val > MAX_RENDERED_LENGTH or (
+                conv not in ("s", "r", "a", "b")
+                and total_len + p_val > MAX_RENDERED_LENGTH
+            ):
                 raise SecurityError(
                     "Format string precision exceeds maximum allowed size."
                 )
-            total_width += p_val
-            if total_width > MAX_RENDERED_LENGTH:
-                raise SecurityError(
-                    "Format string width exceeds maximum allowed size."
-                )
 
-        val: Any = None
         if mapping_key is not None:
-            if mapping is not None and mapping_key in mapping:
-                val = mapping[mapping_key]
-        elif arg_idx < len(pos_args):
+            if mapping is None:
+                raise TypeError("format requires a mapping")
+            lookup_key: Any = (
+                mapping_key.encode("latin-1") if is_bytes else mapping_key
+            )
+            val = mapping[lookup_key]
+        else:
+            if used_mapping or arg_idx >= len(pos_args):
+                raise TypeError("not enough arguments for format string")
             val = pos_args[arg_idx]
             arg_idx += 1
 
-        val_len = _estimate_value_length(val)
+        remaining = MAX_RENDERED_LENGTH - total_len + 64
+        esc_factor = 4 if conv in ("r", "a") else 1
+        _check_bounded_value(
+            val,
+            remaining,
+            escape_factor=esc_factor,
+            raw_bytes=is_bytes and conv in ("s", "b"),
+        )
+
         if (
-            p_val is not None
-            and conv in ("s", "r", "a", "b")
-            and isinstance(val, (str, bytes, bytearray))
+            is_markup
+            and isinstance(val, str)
+            and not isinstance(val, Markup)
+            and conv == "s"
         ):
-            val_len = min(val_len, p_val)
-
-        total_output += max(w_val, p_val or 0, val_len)
-        if total_output > MAX_RENDERED_LENGTH:
-            raise SecurityError(
-                "Formatted output exceeds maximum allowed size."
+            html_extra = 4 * (
+                val.count("<")
+                + val.count(">")
+                + val.count("&")
+                + val.count('"')
+                + val.count("'")
             )
-
-
-def _validate_str_format_call(
-    fmt: str,
-    args: tuple[Any, ...],
-    kwargs: Mapping[Any, Any],
-) -> None:
-    """Reject dynamic format specs and excessive str.format()/format_map() widths."""
-    formatter = string.Formatter()
-    total_width = 0
-    total_output = 0
-    auto_index = 0
-
-    for literal, field_name, format_spec, _conv in formatter.parse(fmt):
-        total_output += len(literal)
-        if total_output > MAX_RENDERED_LENGTH:
-            raise SecurityError(
-                "Formatted output exceeds maximum allowed size."
-            )
-        if field_name is None:
-            continue
-
-        field_width = 0
-        spec_prec: int | None = None
-        if format_spec:
-            if "{" in format_spec or "}" in format_spec:
+            if len(val) + html_extra > remaining:
                 raise SecurityError(
-                    "Dynamic format specifiers are not allowed"
+                    "Formatted output exceeds maximum allowed length."
                 )
-            for num_str in _STR_FORMAT_SPEC_NUM_RE.findall(format_spec):
-                val = int(num_str)
-                if val > MAX_RENDERED_LENGTH:
-                    raise SecurityError(
-                        "Format string width exceeds maximum allowed size."
-                    )
-                field_width = max(field_width, val)
-                total_width += val
-                if total_width > MAX_RENDERED_LENGTH:
-                    raise SecurityError(
-                        "Format string width exceeds maximum allowed size."
-                    )
-            prec_match = _STR_FORMAT_PREC_RE.search(format_spec)
-            if prec_match is not None:
-                spec_prec = int(prec_match.group(1))
 
-        field_val: Any = None
-        if field_name == "":
-            if auto_index < len(args):
-                field_val = args[auto_index]
-            auto_index += 1
-        elif "." not in field_name and "[" not in field_name:
-            if field_name.isdigit():
-                idx = int(field_name)
-                if idx < len(args):
-                    field_val = args[idx]
-            elif field_name in kwargs:
-                field_val = kwargs[field_name]
+        single_spec = (
+            "%"
+            + flags
+            + (width_token or "")
+            + (f".{prec_token}" if prec_token is not None else "")
+            + len_mod
+            + conv
+        )
+        single_spec_args.append(val)
+        spec_tuple = tuple(single_spec_args)
 
-        val_len = _estimate_value_length(field_val)
-        if spec_prec is not None and isinstance(field_val, (str, bytes, bytearray)):
-            val_len = min(val_len, spec_prec)
+        if is_bytes:
+            piece: Any = single_spec.encode("latin-1") % spec_tuple
+        elif markup_cls is not None:
+            piece = str(markup_cls(single_spec) % spec_tuple)
+        else:
+            piece = single_spec % spec_tuple
 
-        total_output += max(field_width, val_len)
-        if total_output > MAX_RENDERED_LENGTH:
+        total_len += len(piece)
+        if total_len > MAX_RENDERED_LENGTH:
             raise SecurityError(
-                "Formatted output exceeds maximum allowed size."
+                "Formatted output exceeds maximum allowed length."
             )
+        parts.append(piece)
+
+    if not used_mapping and mapping is None and arg_idx < len(pos_args):
+        raise TypeError("not all arguments converted during string formatting")
+
+    if fmt_bytes is not None:
+        joined_bytes = b"".join(parts)
+        return (
+            bytearray(joined_bytes)
+            if isinstance(fmt_bytes, bytearray)
+            else joined_bytes
+        )
+
+    joined_str = "".join(parts)
+    return markup_cls(joined_str) if markup_cls is not None else joined_str
+
+
+class _BoundedSandboxedFormatter(SandboxedFormatter):
+    """Incremental SandboxedFormatter enforcing MAX_RENDERED_LENGTH per field."""
+
+    def _vformat(
+        self,
+        format_string: str,
+        args: Sequence[Any],
+        kwargs: Mapping[str, Any],
+        used_args: set[int | str],
+        recursion_depth: int,
+        auto_arg_index: int = 0,
+    ) -> tuple[str, int]:
+        if recursion_depth < 0:
+            raise ValueError("Max string recursion exceeded")
+
+        parts: list[str] = []
+        total_len = 0
+        is_escape_formatter = isinstance(self, EscapeFormatter)
+        auto_index: int | bool = auto_arg_index
+
+        for literal_text, field_name, format_spec, conversion in self.parse(
+            format_string
+        ):
+            if literal_text:
+                total_len += len(literal_text)
+                if total_len > MAX_RENDERED_LENGTH:
+                    raise SecurityError(
+                        "Formatted output exceeds maximum allowed length."
+                    )
+                parts.append(literal_text)
+
+            if field_name is None:
+                continue
+
+            if format_spec:
+                if "{" in format_spec or "}" in format_spec:
+                    raise SecurityError(
+                        "Dynamic format specifiers are not allowed"
+                    )
+                max_spec_width = 0
+                for num_str in _STR_FORMAT_SPEC_NUM_RE.findall(format_spec):
+                    num_val = int(num_str)
+                    if num_val > MAX_RENDERED_LENGTH:
+                        raise SecurityError(
+                            "Format string width exceeds maximum allowed size."
+                        )
+                    if num_val > max_spec_width:
+                        max_spec_width = num_val
+                if is_escape_formatter and any(
+                    ch in format_spec for ch in "<>&\"'"
+                ):
+                    max_spec_width *= 5
+                if total_len + max_spec_width > MAX_RENDERED_LENGTH:
+                    raise SecurityError(
+                        "Format string width exceeds maximum allowed size."
+                    )
+
+            if field_name == "":
+                if auto_index is False:
+                    raise ValueError(
+                        "cannot switch from manual field specification "
+                        "to automatic field numbering"
+                    )
+                field_name = str(auto_index)
+                auto_index += 1
+            elif field_name.isdigit():
+                if auto_index:
+                    raise ValueError(
+                        "cannot switch from manual field specification "
+                        "to automatic field numbering"
+                    )
+                auto_index = False
+
+            obj, arg_used = self.get_field(field_name, args, kwargs)
+            used_args.add(arg_used)
+
+            remaining = MAX_RENDERED_LENGTH - total_len + 64
+            esc_factor = 4 if conversion in ("r", "a") else 1
+            _check_bounded_value(obj, remaining, escape_factor=esc_factor)
+
+            if (
+                isinstance(obj, int)
+                and not isinstance(obj, bool)
+                and format_spec
+                and format_spec.endswith("b")
+                and total_len + obj.bit_length() + 3 > MAX_RENDERED_LENGTH
+            ):
+                raise SecurityError(
+                    "Formatted output exceeds maximum allowed length."
+                )
+
+            if (
+                is_escape_formatter
+                and isinstance(obj, str)
+                and not isinstance(obj, Markup)
+                and conversion in (None, "s")
+            ):
+                html_extra = 4 * (
+                    obj.count("<")
+                    + obj.count(">")
+                    + obj.count("&")
+                    + obj.count('"')
+                    + obj.count("'")
+                )
+                if len(obj) + html_extra > remaining:
+                    raise SecurityError(
+                        "Formatted output exceeds maximum allowed length."
+                    )
+
+            obj = self.convert_field(obj, conversion)
+            piece = self.format_field(obj, format_spec or "")
+            total_len += len(piece)
+            if total_len > MAX_RENDERED_LENGTH:
+                raise SecurityError(
+                    "Formatted output exceeds maximum allowed length."
+                )
+            parts.append(piece)
+
+        return "".join(parts), int(auto_index) if isinstance(auto_index, int) else 0
+
+
+class _BoundedSandboxedEscapeFormatter(_BoundedSandboxedFormatter, EscapeFormatter):
+    """Incremental EscapeFormatter preserving Markup escaping semantics."""
 
 
 def _check_replace_size(
@@ -397,14 +664,11 @@ class _HardenedSandboxedEnvironment(SandboxedEnvironment):
         orig_wordwrap = self.filters["wordwrap"]
 
         def _safe_format(value: Any, *args: Any, **kwargs: Any) -> str:
-            if not (args and kwargs):
-                _validate_printf_format(str(value), kwargs or args)
-            result = orig_format(value, *args, **kwargs)
-            if len(result) > MAX_RENDERED_LENGTH:
-                raise SecurityError(
-                    "Formatted output exceeds maximum allowed size."
-                )
-            return result
+            if args and kwargs:
+                return orig_format(value, *args, **kwargs)
+            fmt = soft_str(value)
+            result = _bounded_printf_format(fmt, kwargs or args)
+            return result if isinstance(result, str) else str(result)
 
         @pass_eval_context
         def _safe_replace(
@@ -601,16 +865,7 @@ class _HardenedSandboxedEnvironment(SandboxedEnvironment):
                     )
         elif operator == "%":
             if isinstance(left, (str, bytes, bytearray)):
-                _validate_printf_format(left, right)
-                result = super().call_binop(context, operator, left, right)
-                if (
-                    isinstance(result, (str, bytes, bytearray))
-                    and len(result) > MAX_RENDERED_LENGTH
-                ):
-                    raise SecurityError(
-                        "Formatted output exceeds maximum allowed size."
-                    )
-                return result
+                return _bounded_printf_format(left, right)
         elif operator == "**":
             if isinstance(left, (int, float, complex)) and isinstance(
                 right, (int, float, complex)
@@ -633,32 +888,40 @@ class _HardenedSandboxedEnvironment(SandboxedEnvironment):
         return super().call_binop(context, operator, left, right)
 
     def wrap_str_format(self, value: Any) -> Callable[..., str] | None:
-        """Guard str.format() and str.format_map() against padding amplification."""
-        wrapped = super().wrap_str_format(value)
-        if wrapped is None:
+        """Wrap str.format() and str.format_map() with incremental bounded formatter."""
+        if not isinstance(
+            value, (types.MethodType, types.BuiltinMethodType)
+        ) or value.__name__ not in ("format", "format_map"):
             return None
 
-        fmt_str = value.__self__
+        f_self: Any = value.__self__
+        if not isinstance(f_self, str):
+            return None
+
+        str_type: type[str] = type(f_self)
         is_format_map = value.__name__ == "format_map"
+        formatter: SandboxedFormatter
+        if isinstance(f_self, Markup):
+            formatter = _BoundedSandboxedEscapeFormatter(self, escape=f_self.escape)
+        else:
+            formatter = _BoundedSandboxedFormatter(self)
+
+        vformat = formatter.vformat
 
         def _bounded_format_wrapper(*args: Any, **kwargs: Any) -> str:
             if is_format_map:
-                mapping: Mapping[Any, Any] = (
-                    args[0]
-                    if not kwargs and len(args) == 1 and isinstance(args[0], Mapping)
-                    else {}
-                )
-                _validate_str_format_call(fmt_str, (), mapping)
-            else:
-                _validate_str_format_call(fmt_str, args, kwargs)
-            result = wrapped(*args, **kwargs)
-            if len(result) > MAX_RENDERED_LENGTH:
-                raise SecurityError(
-                    "Formatted output exceeds maximum allowed size."
-                )
-            return result
+                if kwargs:
+                    raise TypeError("format_map() takes no keyword arguments")
+                if len(args) != 1:
+                    raise TypeError(
+                        f"format_map() takes exactly one argument ({len(args)} given)"
+                    )
+                kwargs = args[0]
+                args = ()
 
-        return update_wrapper(_bounded_format_wrapper, wrapped)
+            return str_type(vformat(f_self, args, kwargs))
+
+        return update_wrapper(_bounded_format_wrapper, value)
 
     def call(
         __self,  # noqa: N805
@@ -709,15 +972,12 @@ class _HardenedSandboxedEnvironment(SandboxedEnvironment):
                         )
                     items.append(s_item)
                 args = (items, *args[1:])
-            elif method_name == "format" and isinstance(owner, str):
-                _validate_str_format_call(owner, args, kwargs)
-            elif method_name == "format_map" and isinstance(owner, str):
-                mapping: Mapping[Any, Any] = (
-                    args[0]
-                    if not kwargs and len(args) == 1 and isinstance(args[0], Mapping)
-                    else {}
-                )
-                _validate_str_format_call(owner, (), mapping)
+            elif method_name in ("format", "format_map") and isinstance(owner, str):
+                if not __self.is_safe_callable(__obj):
+                    raise SecurityError(f"{__obj!r} is not safely callable")
+                wrapped_fmt = __self.wrap_str_format(__obj)
+                if wrapped_fmt is not None:
+                    return wrapped_fmt(*args, **kwargs)
 
         result = super().call(__context, __obj, *args, **kwargs)
         if (

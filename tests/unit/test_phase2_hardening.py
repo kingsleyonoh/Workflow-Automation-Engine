@@ -16,12 +16,14 @@ import os
 import time
 import tracemalloc
 import uuid
+from types import MappingProxyType
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
 import respx
 from httpx import ASGITransport, AsyncClient
+from markupsafe import Markup
 from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
@@ -260,6 +262,100 @@ class TestJinja2DoSHardening:
             evaluate_expression('{{ "100%% of %s" % "users" }}', {})
             == "100% of users"
         )
+        assert evaluate_expression('{{ "{} {}".format("a", "b") }}', {}) == "a b"
+        assert (
+            evaluate_expression(
+                '{{ "{name}: {val:>5}".format_map(m) }}',
+                {"m": MappingProxyType({"name": "score", "val": 42})},
+            )
+            == "score:    42"
+        )
+        assert (
+            evaluate_expression('{{ "100%% ok: %s" % "yes" }}', {})
+            == "100% ok: yes"
+        )
+        assert (
+            evaluate_expression('{{ "%(k)s" % {"k": "ok"} }}', {}) == "ok"
+        )
+        assert (
+            evaluate_expression(
+                '{{ (fmt % d).decode("ascii") }}',
+                {"fmt": b"%(k)s", "d": {b"k": b"ok"}},
+            )
+            == "ok"
+        )
+        assert (
+            evaluate_expression('{{ "%s=%d" | format("x", 42) }}', {}) == "x=42"
+        )
+        assert (
+            evaluate_expression(
+                "{{ tpl.format(val) }}",
+                {"tpl": Markup("<b>{}</b>"), "val": "<script>"},
+            )
+            == "<b>&lt;script&gt;</b>"
+        )
+        assert (
+            evaluate_expression(
+                "{{ tpl % val }}",
+                {"tpl": Markup("<b>%s</b>"), "val": "<script>"},
+            )
+            == "<b>&lt;script&gt;</b>"
+        )
+        assert (
+            evaluate_expression(
+                "{{ tpl | format(val) }}",
+                {"tpl": Markup("<b>%s</b>"), "val": "<script>"},
+            )
+            == "<b>&lt;script&gt;</b>"
+        )
+
+    def test_format_sandbox_dunder_and_cyclic_safety(self):
+        from src.lib.expressions import _check_bounded_value, evaluate_expression
+
+        # Sandboxed dunder rejection must remain enforced via SandboxedFormatter
+        with pytest.raises(AppError) as exc_info:
+            evaluate_expression('{{ "{0.__class__}".format("a") }}', {})
+        assert exc_info.value.code == "EXPRESSION_ERROR"
+        assert "Unsafe expression blocked" in exc_info.value.message
+
+        # Mixing manual and auto fields raises EXPRESSION_ERROR cleanly
+        with pytest.raises(AppError) as mix_exc:
+            evaluate_expression('{{ "{} {0}".format("a") }}', {})
+        assert mix_exc.value.code == "EXPRESSION_ERROR"
+
+        # Extra unconsumed positional args in % raises EXPRESSION_ERROR cleanly
+        with pytest.raises(AppError) as extra_exc:
+            evaluate_expression('{{ "%s" % ("a", "b") }}', {})
+        assert extra_exc.value.code == "EXPRESSION_ERROR"
+
+        # Cyclic containers do not infinite-loop during bounded size check
+        cyclic_list: list = []
+        cyclic_list.append(cyclic_list)
+        assert (
+            evaluate_expression('{{ "{0}".format(x) }}', {"x": cyclic_list})
+            == "[[...]]"
+        )
+        assert (
+            evaluate_expression('{{ "%s" % (x,) }}', {"x": cyclic_list})
+            == "[[...]]"
+        )
+
+        cyclic_dict: dict = {}
+        cyclic_dict["self"] = cyclic_dict
+        assert (
+            evaluate_expression('{{ "{0}".format(x) }}', {"x": cyclic_dict})
+            == "{'self': {...}}"
+        )
+        assert (
+            evaluate_expression('{{ "%s" % (x,) }}', {"x": cyclic_dict})
+            == "{'self': {...}}"
+        )
+
+        # Deep nesting never hits Python recursion limit in iterative size check
+        deep: object = "ok"
+        for _ in range(1500):
+            deep = [deep]
+        _check_bounded_value(deep, 1_048_576)
 
     @pytest.mark.parametrize(
         ("case_id", "tpl", "ctx", "expected_snippet"),
@@ -366,6 +462,165 @@ class TestJinja2DoSHardening:
                 "{{ ('%10000000.s' % 'a') | length }}",
                 {},
                 "Format string width",
+            ),
+            # --- Recovery Pass 3: Container / namespace repr amplification ---
+            (
+                "format_container_list_50x10k",
+                '{{ ("{0}" * 500).format(["a" * 10000] * 50) | length }}',
+                {},
+                "Formatted output exceeds maximum allowed length",
+            ),
+            (
+                "pct_mapping_list_100x10k",
+                "{{ (('%(k)s' * 100) % {'k': ['a' * 10000] * 100}) | length }}",
+                {},
+                "Formatted output exceeds maximum allowed length",
+            ),
+            (
+                "format_container_list_10x10k",
+                '{{ ("{0}" * 500).format(["a" * 10000] * 10) | length }}',
+                {},
+                "Formatted output exceeds maximum allowed length",
+            ),
+            (
+                "pct_tuple_list_10x10k",
+                "{{ (('%s' * 500) % ((['a' * 10000] * 10,) * 500)) | length }}",
+                {},
+                "Formatted output exceeds maximum allowed length",
+            ),
+            (
+                "filter_pos_list_10x10k",
+                "{{ (('%s' * 500) | format(*([['a' * 10000] * 10] * 500))) "
+                "| length }}",
+                {},
+                "Formatted output exceeds maximum allowed length",
+            ),
+            (
+                "filter_kw_list_10x10k",
+                "{{ (('%(k)s' * 500) | format(k=['a' * 10000] * 10)) | length }}",
+                {},
+                "Formatted output exceeds maximum allowed length",
+            ),
+            (
+                "format_namespace_repr",
+                '{{ ("{0}" * 500).format(namespace(a="x" * 10000, b="y" * 10000)) '
+                "| length }}",
+                {},
+                "Formatted output exceeds maximum allowed length",
+            ),
+            (
+                "pct_namespace_repr",
+                "{{ (('%(k)s' * 500) % {'k': namespace(a='x' * 10000, "
+                "b='y' * 10000)}) | length }}",
+                {},
+                "Formatted output exceeds maximum allowed length",
+            ),
+            (
+                "format_dict_repr",
+                '{{ ("{0}" * 500).format({"a": "x" * 10000}) | length }}',
+                {},
+                "Formatted output exceeds maximum allowed length",
+            ),
+            (
+                "format_single_huge_list",
+                '{{ "{0}".format(["a" * 10000] * 200) | length }}',
+                {},
+                "Formatted output exceeds maximum allowed length",
+            ),
+            (
+                "pct_single_huge_list",
+                '{{ ("%s" % (["a" * 10000] * 200,)) | length }}',
+                {},
+                "Formatted output exceeds maximum allowed length",
+            ),
+            (
+                "format_dag_shared_subcontainer_bomb",
+                "{% set a = ['x' * 10000] * 10 %}"
+                "{{ '{0}'.format([a] * 100) | length }}",
+                {},
+                "Formatted output exceeds maximum allowed length",
+            ),
+            # --- Recovery Pass 3: Nested field references ---
+            (
+                "format_nested_dict_ref",
+                '{{ ("{0[a]}" * 1500).format({"a": "x" * 10000}) | length }}',
+                {},
+                "Formatted output exceeds maximum allowed length",
+            ),
+            (
+                "format_nested_list_ref",
+                '{{ ("{0[0]}" * 1500).format(["x" * 10000]) | length }}',
+                {},
+                "Formatted output exceeds maximum allowed length",
+            ),
+            (
+                "format_nested_ns_attr_ref",
+                '{{ ("{w.a}" * 1500).format(w=namespace(a="x" * 10000)) | length }}',
+                {},
+                "Formatted output exceeds maximum allowed length",
+            ),
+            (
+                "format_map_nested_dict_ref",
+                '{{ ("{w[a]}" * 1500).format_map({"w": {"a": "x" * 10000}}) '
+                "| length }}",
+                {},
+                "Formatted output exceeds maximum allowed length",
+            ),
+            (
+                "format_map_ctx_dict_ref",
+                '{{ ("{w[a]}" * 1000).format_map({"w": {"a": x}}) | length }}',
+                {"x": "a" * 50_000},
+                "Formatted output exceeds maximum allowed length",
+            ),
+            (
+                "format_map_ctx_mapping_proxy_ref",
+                '{{ ("{w[a]}" * 1000).format_map(m) | length }}',
+                {
+                    "m": MappingProxyType(
+                        {"w": MappingProxyType({"a": "a" * 50_000})}
+                    )
+                },
+                "Formatted output exceeds maximum allowed length",
+            ),
+            (
+                "indirect_bound_format_ref",
+                '{% set f = ("{0[a]}" * 1500).format %}'
+                '{{ f({"a": "x" * 10000}) | length }}',
+                {},
+                "Formatted output exceeds maximum allowed length",
+            ),
+            (
+                "indirect_bound_format_map_ref",
+                '{% set f = ("{w[a]}" * 1500).format_map %}'
+                '{{ f({"w": {"a": "x" * 10000}}) | length }}',
+                {},
+                "Formatted output exceeds maximum allowed length",
+            ),
+            # --- Recovery Pass 3: Bytes mapping key ---
+            (
+                "bytes_mapping_key_amplification",
+                "{{ ((fmt * 1000) % d) | length }}",
+                {"fmt": b"%(k)s", "d": {b"k": b"a" * 10_000}},
+                "Formatted output exceeds maximum allowed length",
+            ),
+            # --- Recovery Pass 3: !r / %r escape amplification ---
+            (
+                "format_repr_nul_1000",
+                '{{ ("{0!r}" * 1000).format("\\x00" * 1000) | length }}',
+                {},
+                "Formatted output exceeds maximum allowed length",
+            ),
+            (
+                "format_repr_nul_500",
+                '{{ ("{0!r}" * 1000).format("\\x00" * 500) | length }}',
+                {},
+                "Formatted output exceeds maximum allowed length",
+            ),
+            (
+                "pct_repr_nul_500",
+                "{{ (('%(k)r' * 1000) % {'k': '\\x00' * 500}) | length }}",
+                {},
+                "Formatted output exceeds maximum allowed length",
             ),
         ],
     )

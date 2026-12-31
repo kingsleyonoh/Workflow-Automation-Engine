@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.api.workflow_models import generate_webhook_path
 from src.db.models import Workflow
+from src.db.tenant_scope import bind_tenant
 from src.lib.logger import get_logger
 from src.tenants.models import TenantWithKey
 from src.tenants.service import check_tenants_exist, register_tenant
@@ -136,6 +137,7 @@ async def seed_sample_workflows(
     Returns:
         Number of workflows created.
     """
+    await bind_tenant(session, tenant_id)
     stmt = (
         select(func.count())
         .select_from(Workflow)

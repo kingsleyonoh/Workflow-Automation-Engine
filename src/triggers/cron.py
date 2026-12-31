@@ -8,17 +8,18 @@ On workflow update/delete, dynamically updates the scheduler.
 import asyncio
 import contextlib
 import time
+from collections import Counter
 from datetime import UTC, datetime
 from typing import Any
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
-from sqlalchemy import and_, select
+from sqlalchemy import and_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config import settings
 from src.db.models import Workflow
-from src.db.tenant_scope import bind_tenant, directory_ids, verify_runtime
+from src.db.tenant_scope import bind_tenant, verify_runtime
 from src.lib.logger import get_logger
 
 logger = get_logger(__name__)
@@ -27,8 +28,30 @@ logger = get_logger(__name__)
 _scheduler: AsyncIOScheduler | None = None
 
 
+async def reserve_cron_slot(session: AsyncSession) -> None:
+    """Serialize new activations until commit, across API processes."""
+    if not settings.tenant_rls_enabled:
+        return
+    # Separate statements give the count a fresh READ COMMITTED snapshot
+    # after waiting for a concurrent activator to finish.
+    await session.execute(text("SELECT pg_advisory_xact_lock(721083, 1)"))
+    count = await session.scalar(
+        text("SELECT count(*) FROM workflow_directory.cron_slots(:capacity)"),
+        {"capacity": settings.max_cron_workflows},
+    )
+    if count >= settings.max_cron_workflows:
+        from src.lib.utils import AppError
+
+        raise AppError(
+            code="CRON_CAPACITY",
+            message="Scheduled workflow capacity reached. No changes were saved.",
+            status_code=409,
+        )
+
+
 async def load_cron_workflows(
     session: AsyncSession,
+    limit: int | None = None,
 ) -> list[Workflow]:
     """Load all active cron-triggered workflows from the database.
 
@@ -47,8 +70,10 @@ async def load_cron_workflows(
                 Workflow.is_active.is_(True),
             )
         )
-        .limit(settings.max_cron_workflows + int(settings.tenant_rls_enabled))
+        .limit(settings.max_cron_workflows if limit is None else limit)
     )
+    if limit is not None:
+        stmt = stmt.order_by(Workflow.created_at, Workflow.id)
     result = await session.execute(stmt)
     workflows = list(result.scalars().all())
 
@@ -402,14 +427,21 @@ async def start_scheduler() -> AsyncIOScheduler:
     if settings.tenant_rls_enabled:
         async with async_session_factory() as session:
             await verify_runtime(session)
-            tenants = await directory_ids(session)
+            capacity = settings.max_cron_workflows
+            slots = list(
+                await session.scalars(
+                    text("SELECT * FROM workflow_directory.cron_slots(:limit)"),
+                    {"limit": capacity + 1},
+                )
+            )
+        # Pre-existing excess must not prevent API startup or disable all jobs.
+        if len(slots) > capacity:
+            logger.error("cron_capacity_exceeded", capacity=capacity)
         workflows: list[Workflow] = []
-        for tenant_id in tenants:
+        for tenant_id, limit in Counter(slots[:capacity]).items():
             async with async_session_factory() as session:
                 await bind_tenant(session, tenant_id)
-                workflows.extend(await load_cron_workflows(session))
-        if len(workflows) > settings.max_cron_workflows:
-            raise RuntimeError("Cron capacity exceeded across tenants")
+                workflows.extend(await load_cron_workflows(session, limit))
     else:
         async with async_session_factory() as session:
             workflows = await load_cron_workflows(session)
@@ -482,6 +514,14 @@ async def add_cron_job(workflow: Workflow) -> None:
     cron_expr = (workflow.trigger_config or {}).get("cron_expression", "")
     if not cron_expr:
         await remove_cron_job(str(workflow.id))
+        return
+
+    if (
+        settings.tenant_rls_enabled
+        and not _scheduler.get_job(f"cron_{workflow.id}")
+        and len(_scheduler.get_jobs()) >= settings.max_cron_workflows
+    ):
+        logger.error("cron_capacity_exceeded", capacity=settings.max_cron_workflows)
         return
 
     try:

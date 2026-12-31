@@ -24,6 +24,7 @@ from src.api.workflow_models import (
     generate_webhook_path,
     workflow_to_response,
 )
+from src.config import settings
 from src.db.models import Workflow
 from src.db.postgres import async_session_factory
 from src.db.tenant_scope import bind_tenant
@@ -31,7 +32,12 @@ from src.engine.parser import parse_workflow_definition
 from src.lib.cache import workflow_cache
 from src.lib.logger import get_logger
 from src.lib.utils import AppError
-from src.triggers.cron import add_cron_job, parse_cron_expression, remove_cron_job
+from src.triggers.cron import (
+    add_cron_job,
+    parse_cron_expression,
+    remove_cron_job,
+    reserve_cron_slot,
+)
 
 logger = get_logger(__name__)
 
@@ -108,6 +114,8 @@ async def create_workflow(
 
     async with async_session_factory() as session:
         await bind_tenant(session, tenant.id)
+        if workflow.trigger_type == "cron" and workflow.is_active:
+            await reserve_cron_slot(session)
         session.add(workflow)
         await session.commit()
         await session.refresh(workflow)
@@ -249,7 +257,9 @@ async def update_workflow(
 
     async with async_session_factory() as session:
         await bind_tenant(session, tenant.id)
-        workflow = await _get_tenant_workflow(session, workflow_id, tenant.id)
+        workflow = await _get_tenant_workflow(
+            session, workflow_id, tenant.id, for_update=True
+        )
 
         effective_trigger_type = body.trigger_type or workflow.trigger_type
         effective_trigger_config = (
@@ -258,6 +268,14 @@ async def update_workflow(
             else workflow.trigger_config
         )
         _validate_cron_trigger_config(effective_trigger_type, effective_trigger_config)
+
+        active = workflow.is_active if body.is_active is None else body.is_active
+        if (
+            effective_trigger_type == "cron"
+            and active
+            and not (workflow.trigger_type == "cron" and workflow.is_active)
+        ):
+            await reserve_cron_slot(session)
 
         if body.name is not None:
             workflow.name = body.name
@@ -355,6 +373,8 @@ async def _get_tenant_workflow(
     session: AsyncSession,
     workflow_id: uuid.UUID,
     tenant_id: uuid.UUID,
+    *,
+    for_update: bool = False,
 ) -> Workflow:
     """Fetch a workflow scoped to the given tenant.
 
@@ -368,6 +388,8 @@ async def _get_tenant_workflow(
             Workflow.tenant_id == tenant_id,
         )
     )
+    if for_update and settings.tenant_rls_enabled:
+        stmt = stmt.with_for_update()
     result = await session.execute(stmt)
     workflow = result.scalar_one_or_none()
 

@@ -4,6 +4,7 @@ Loads all environment variables with sensible defaults for local development.
 Values can be overridden via .env file or environment variables.
 """
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -53,7 +54,7 @@ class Settings(BaseSettings):
 
     # Scheduler
     cron_timezone: str = "UTC"
-    max_cron_workflows: int = 50
+    max_cron_workflows: int = Field(default=50, ge=0, lt=2147483647)
 
     # Workers
     arq_concurrency: int = 10

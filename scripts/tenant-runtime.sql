@@ -21,7 +21,7 @@ REVOKE ALL ON SCHEMA workflow_directory FROM PUBLIC;
 GRANT USAGE ON SCHEMA public TO workflow_runtime, workflow_directory_reader;
 GRANT USAGE ON SCHEMA workflow_directory TO workflow_runtime;
 GRANT SELECT (id, api_key_prefix) ON public.tenants TO workflow_directory_reader;
-GRANT SELECT (tenant_id, webhook_path) ON public.workflows TO workflow_directory_reader;
+GRANT SELECT (tenant_id, webhook_path, is_active, trigger_type, created_at, id) ON public.workflows TO workflow_directory_reader;
 
 -- Preserve row checks for every write. Treat both never-set and reset
 -- transaction-local settings as unbound, including pooled connections.
@@ -68,6 +68,12 @@ AS $$ SELECT tenant_id FROM public.workflows WHERE webhook_path = $1 $$;
 CREATE FUNCTION workflow_directory.tenant_ids() RETURNS SETOF uuid
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
 AS $$ SELECT id FROM public.tenants ORDER BY id $$;
+-- One tenant ID per active schedule, in stable admission order. No job content.
+CREATE FUNCTION workflow_directory.cron_slots(capacity integer) RETURNS SETOF uuid
+LANGUAGE sql STABLE STRICT SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+AS $$ SELECT tenant_id FROM public.workflows
+      WHERE trigger_type = 'cron' AND is_active
+      ORDER BY created_at, id LIMIT capacity $$;
 REVOKE ALL ON ALL FUNCTIONS IN SCHEMA workflow_directory FROM PUBLIC;
 GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA workflow_directory TO workflow_runtime;
 RESET ROLE;

@@ -5,31 +5,11 @@ app.current_tenant_id restricts row visibility per tenant.
 Runs against the real local PostgreSQL test database.
 """
 
-import os
 import uuid
-from urllib.parse import urlparse, urlunparse
 
-import asyncpg
 import pytest
 
 pytestmark = pytest.mark.integration
-
-RAW_TEST_DB_URL = os.getenv(
-    "TEST_DATABASE_URL",
-    "postgresql+asyncpg://postgres:devpass@localhost:5435/workflows_test",
-).replace("postgresql+asyncpg://", "postgresql://")
-
-
-def _app_user_url(password: str | None = None) -> str:
-    parsed = urlparse(RAW_TEST_DB_URL)
-    host_port = parsed.hostname or "localhost"
-    if parsed.port:
-        host_port = f"{host_port}:{parsed.port}"
-    pw = password if password is not None else (parsed.password or "")
-    netloc = f"app_user:{pw}@{host_port}" if pw else f"app_user@{host_port}"
-    return urlunparse(
-        (parsed.scheme, netloc, parsed.path, parsed.params, parsed.query, parsed.fragment)
-    )
 
 
 async def _create_tenant(conn, name: str = "Test Tenant") -> uuid.UUID:
@@ -199,47 +179,19 @@ class TestRLSTenantIsolation:
     an 'app_user' role for this purpose.
     """
 
-    async def _setup_app_user_conn(self, migrated_db):
-        """Create connection as app_user with a specific tenant_id set."""
-        # We connect as postgres (superuser) to set up data,
-        # then test RLS using a separate connection with app_user role.
-        return migrated_db
-
     async def test_rls_tenants_isolates_by_tenant_id(self, migrated_db):
         """Tenants table RLS restricts SELECT to matching tenant."""
         async with migrated_db.acquire() as conn:
             tenant_a = await _create_tenant(conn, "Tenant A")
             tenant_b = await _create_tenant(conn, "Tenant B")
 
-            # Create app_user role if not exists and grant permissions
-            await conn.execute(
-                "DO $$ BEGIN "
-                "IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'app_user') "
-                "THEN CREATE ROLE app_user LOGIN; END IF; END $$"
-            )
-            await conn.execute("GRANT ALL ON ALL TABLES IN SCHEMA public TO app_user")
-
-        # Connect as app_user to test RLS
-        app_url = _app_user_url()
-        try:
-            app_conn = await asyncpg.connect(app_url)
-        except asyncpg.InvalidPasswordError:
-            # If password auth is required, set it
-            async with migrated_db.acquire() as conn:
-                await conn.execute(
-                    "ALTER ROLE app_user WITH PASSWORD 'app_user_pass' LOGIN"
-                )
-            app_conn = await asyncpg.connect(_app_user_url("app_user_pass"))
-
-        try:
-            # Set tenant context to Tenant A
-            await app_conn.execute(f"SET app.current_tenant_id = '{tenant_a}'")
-            rows = await app_conn.fetch("SELECT id FROM tenants")
+            async with conn.transaction():
+                await conn.execute("SET LOCAL ROLE app_user")
+                await conn.execute(f"SET LOCAL app.current_tenant_id = '{tenant_a}'")
+                rows = await conn.fetch("SELECT id FROM tenants")
             tenant_ids = {r["id"] for r in rows}
             assert tenant_a in tenant_ids
             assert tenant_b not in tenant_ids
-        finally:
-            await app_conn.close()
 
     async def test_rls_workflows_isolates_by_tenant_id(self, migrated_db):
         """Workflows table RLS restricts SELECT to matching tenant."""
@@ -249,31 +201,13 @@ class TestRLSTenantIsolation:
             wf_a = await _create_workflow(conn, tenant_a)
             wf_b = await _create_workflow(conn, tenant_b)
 
-            await conn.execute(
-                "DO $$ BEGIN "
-                "IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'app_user') "
-                "THEN CREATE ROLE app_user LOGIN; END IF; END $$"
-            )
-            await conn.execute("GRANT ALL ON ALL TABLES IN SCHEMA public TO app_user")
-
-        app_url = _app_user_url()
-        try:
-            app_conn = await asyncpg.connect(app_url)
-        except asyncpg.InvalidPasswordError:
-            async with migrated_db.acquire() as conn:
-                await conn.execute(
-                    "ALTER ROLE app_user WITH PASSWORD 'app_user_pass' LOGIN"
-                )
-            app_conn = await asyncpg.connect(_app_user_url("app_user_pass"))
-
-        try:
-            await app_conn.execute(f"SET app.current_tenant_id = '{tenant_a}'")
-            rows = await app_conn.fetch("SELECT id FROM workflows")
+            async with conn.transaction():
+                await conn.execute("SET LOCAL ROLE app_user")
+                await conn.execute(f"SET LOCAL app.current_tenant_id = '{tenant_a}'")
+                rows = await conn.fetch("SELECT id FROM workflows")
             workflow_ids = {r["id"] for r in rows}
             assert wf_a in workflow_ids
             assert wf_b not in workflow_ids
-        finally:
-            await app_conn.close()
 
     async def test_rls_executions_isolates_by_tenant_id(self, migrated_db):
         """Executions table RLS restricts SELECT to matching tenant."""
@@ -285,28 +219,10 @@ class TestRLSTenantIsolation:
             exec_a = await _create_execution(conn, tenant_a, wf_a)
             exec_b = await _create_execution(conn, tenant_b, wf_b)
 
-            await conn.execute(
-                "DO $$ BEGIN "
-                "IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'app_user') "
-                "THEN CREATE ROLE app_user LOGIN; END IF; END $$"
-            )
-            await conn.execute("GRANT ALL ON ALL TABLES IN SCHEMA public TO app_user")
-
-        app_url = _app_user_url()
-        try:
-            app_conn = await asyncpg.connect(app_url)
-        except asyncpg.InvalidPasswordError:
-            async with migrated_db.acquire() as conn:
-                await conn.execute(
-                    "ALTER ROLE app_user WITH PASSWORD 'app_user_pass' LOGIN"
-                )
-            app_conn = await asyncpg.connect(_app_user_url("app_user_pass"))
-
-        try:
-            await app_conn.execute(f"SET app.current_tenant_id = '{tenant_a}'")
-            rows = await app_conn.fetch("SELECT id FROM executions")
+            async with conn.transaction():
+                await conn.execute("SET LOCAL ROLE app_user")
+                await conn.execute(f"SET LOCAL app.current_tenant_id = '{tenant_a}'")
+                rows = await conn.fetch("SELECT id FROM executions")
             exec_ids = {r["id"] for r in rows}
             assert exec_a in exec_ids
             assert exec_b not in exec_ids
-        finally:
-            await app_conn.close()

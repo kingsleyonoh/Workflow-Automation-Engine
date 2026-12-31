@@ -9,7 +9,7 @@
 #     ssh user@your-vps "cd /opt/workflow-engine && ./scripts/deploy.sh"
 #
 # Prerequisites:
-#   - Docker and Docker Compose installed on the VPS
+#   - Python 3, Docker and Docker Compose installed on the VPS
 #   - Traefik running as a reverse proxy with the 'traefik-public' network
 #   - .env file configured with production values (see .env.production.example)
 #   - Git repository cloned to the deployment directory
@@ -49,6 +49,8 @@ check_prerequisites() {
         error ".env file not found. Copy .env.production.example to .env and configure it."
     fi
 
+    check_legacy_mode
+
     # Check Traefik network exists
     if ! docker network inspect traefik-public &>/dev/null; then
         log "Creating traefik-public network..."
@@ -56,6 +58,14 @@ check_prerequisites() {
     fi
 
     log "Prerequisites OK"
+}
+
+# The legacy stack migrates from the app container. Reject scoped settings
+# before any infrastructure change, and again after the checkout changes.
+check_legacy_mode() {
+    docker compose -f "${DEPLOY_DIR}/${COMPOSE_FILE}" config --format json |
+        python3 "${DEPLOY_DIR}/scripts/check_legacy_mode.py" ||
+        error "Cannot verify legacy mode. Restricted deployments require a separate migration login."
 }
 
 # Pull latest code
@@ -151,6 +161,7 @@ main() {
 
     check_prerequisites
     pull_latest
+    check_legacy_mode
     deploy_containers
     run_migrations
     verify_deployment

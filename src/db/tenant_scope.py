@@ -46,6 +46,8 @@ async def verify_runtime(session: AsyncSession) -> None:
         SELECT current_user = session_user AND current_user = 'workflow_runtime'
           AND NOT (rolsuper OR rolbypassrls OR rolcreaterole
                    OR rolcreatedb OR rolreplication)
+          AND NOT EXISTS (SELECT 1 FROM pg_database
+                          WHERE datname = current_database() AND datdba = r.oid)
           AND NOT EXISTS (SELECT 1 FROM pg_auth_members WHERE member = r.oid)
           AND (SELECT count(*) = 6 FROM pg_class c
                WHERE c.relnamespace = 'public'::regnamespace
@@ -54,6 +56,8 @@ async def verify_runtime(session: AsyncSession) -> None:
                  AND c.relrowsecurity AND c.relowner <> r.oid)
           AND has_function_privilege('workflow_directory.by_prefix(text)', 'EXECUTE')
           AND has_function_privilege('workflow_directory.by_path(text)', 'EXECUTE')
+          AND has_function_privilege(
+              'workflow_directory.cron_slots(integer)', 'EXECUTE')
           AND has_function_privilege('workflow_directory.tenant_ids()', 'EXECUTE')
         FROM pg_roles r WHERE rolname = current_user
     """)

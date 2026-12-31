@@ -1,7 +1,9 @@
 """Prove bootstrap and session boundaries with non-owner connections."""
 
+import asyncio
 import os
 import secrets
+import signal
 import uuid
 from pathlib import Path
 
@@ -55,6 +57,7 @@ async def test_restricted_entry_points(migrated_db, monkeypatch):
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     monkeypatch.setattr(settings, "tenant_rls_enabled", True)
     monkeypatch.setattr(postgres, "async_session_factory", sessions)
+    from arq.worker import create_worker
     from httpx import ASGITransport, AsyncClient
 
     from src.api import tenants, webhooks, workflows
@@ -62,7 +65,9 @@ async def test_restricted_entry_points(migrated_db, monkeypatch):
     from src.db.models import Execution
     from src.db.redis import close_redis
     from src.main import app
-    from src.queue.tasks import execute_workflow
+    from src.queue.tasks import dispatch_workflow
+    from src.queue.worker import WorkerSettings
+    from src.tenants.seed import seed_sample_workflows
 
     for module in (auth, tenants, workflows, webhooks):
         monkeypatch.setattr(module, "async_session_factory", sessions)
@@ -78,6 +83,12 @@ async def test_restricted_entry_points(migrated_db, monkeypatch):
             assert not await admin.fetchval(
                 "SELECT rolcanlogin FROM pg_roles WHERE rolname='app_user'"
             )
+        async with sessions() as s:
+            sample = await register_tenant("seed", s)
+            await s.commit()
+        async with sessions() as s:
+            assert await seed_sample_workflows(s, sample.id) == 1
+            await s.commit()
         for name in ("first", "second"):
             async with sessions() as s:
                 tenant = await register_tenant(name, s)
@@ -192,6 +203,33 @@ async def test_restricted_entry_points(migrated_db, monkeypatch):
                 await http.put(path, headers=headers, json={"name": "updated"})
             ).status_code == 200
             assert (await http.get(path, headers=headers)).json()["name"] == "updated"
+            schedule = {
+                "trigger_type": "cron",
+                "trigger_config": {"cron_expression": "5 1 * * *"},
+            }
+            with monkeypatch.context() as patch:
+                patch.setattr(settings, "max_cron_workflows", 2)
+                assert (
+                    await http.put(path, headers=headers, json=schedule)
+                ).status_code == 409
+                assert (await http.get(path, headers=headers)).json()[
+                    "trigger_type"
+                ] == "manual"
+                extra = {**schedule, "name": "excess", "steps": rows[0]["steps"]}
+                assert (
+                    await http.post("/api/workflows", headers=headers, json=extra)
+                ).status_code == 409
+                assert (
+                    await http.put(
+                        "/api/workflows/" + ids[1],
+                        headers=headers,
+                        json={"description": "still active"},
+                    )
+                ).status_code == 200
+                patch.setattr(settings, "max_cron_workflows", 3)
+                assert (
+                    await http.put(path, headers=headers, json=schedule)
+                ).status_code == 200
             assert (await http.delete(path, headers=headers)).status_code == 200
             assert (await http.get(path, headers=headers)).status_code == 404
             rotated = await http.post("/api/tenants/me/rotate-key", headers=headers)
@@ -203,6 +241,37 @@ async def test_restricted_entry_points(migrated_db, monkeypatch):
             assert (
                 await http.get("/api/tenants/me", headers=current)
             ).status_code == 200
+            # Give two tenants separate physical connections to race for
+            # the final slot. The earlier pool-reuse checks stay single-slot.
+            racing = create_async_engine(
+                engine.url,
+                pool_size=2,
+                max_overflow=0,
+            )
+            try:
+                with monkeypatch.context() as patch:
+                    patch.setattr(settings, "max_cron_workflows", 3)
+                    patch.setattr(
+                        workflows,
+                        "async_session_factory",
+                        async_sessionmaker(racing, expire_on_commit=False),
+                    )
+                    attempts = await asyncio.gather(
+                        http.post("/api/workflows", headers=foreign, json=extra),
+                        http.post("/api/workflows", headers=current, json=extra),
+                    )
+                    assert sorted(r.status_code for r in attempts) == [201, 409]
+                    index = next(
+                        i for i, r in enumerate(attempts) if r.status_code == 201
+                    )
+                    created_path = "/api/workflows/" + attempts[index].json()["id"]
+                    assert (
+                        await http.delete(
+                            created_path, headers=[foreign, current][index]
+                        )
+                    ).status_code == 200
+            finally:
+                await racing.dispose()
         scheduler = await cron.start_scheduler()
         try:
             assert {job.args[1] for job in scheduler.get_jobs()} == {
@@ -210,13 +279,36 @@ async def test_restricted_entry_points(migrated_db, monkeypatch):
             }
         finally:
             await cron.stop_scheduler()
+        with monkeypatch.context() as patch:
+            patch.setattr(settings, "max_cron_workflows", 1)
+            scheduler = await cron.start_scheduler()
+            try:
+                async with sessions() as s:
+                    await bind_tenant(s, keys[1].id)
+                    excess = await s.get(Workflow, uuid.UUID(ids[1]))
+                    await cron.add_cron_job(excess)
+                assert [job.args[0] for job in scheduler.get_jobs()] == [ids[0]]
+            finally:
+                await cron.stop_scheduler()
         # Run a real offline transformation once. The wrong tenant must
         # not be able to trigger the other tenant's scheduled workflow.
         await cron._execute_cron_workflow(ids[0], str(keys[1].id))
         await cron._execute_cron_workflow(ids[0], str(keys[0].id))
-        await execute_workflow(
-            {"db_session_factory": sessions}, ids[1], str(keys[1].id), {}
+        monkeypatch.setattr(settings, "async_execution_enabled", True)
+        assert await dispatch_workflow(ids[1], str(keys[1].id), {})
+        worker = create_worker(
+            WorkerSettings, burst=True, handle_signals=False, cron_jobs=[]
         )
+        try:
+            await worker.async_run()
+            assert worker.jobs_complete == 1 and worker.jobs_failed == 0
+        finally:
+            # arq passes this value to its own cleanup callback. Windows
+            # has no SIGUSR1. No OS signal is sent or handler installed.
+            with monkeypatch.context() as patch:
+                if not hasattr(signal, "SIGUSR1"):
+                    patch.setattr(signal, "SIGUSR1", signal.SIGTERM, raising=False)
+                await worker.close()
         for tenant, workflow_id in zip(keys, ids, strict=True):
             async with sessions() as s:
                 await bind_tenant(s, tenant.id)

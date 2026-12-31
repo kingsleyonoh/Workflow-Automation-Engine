@@ -34,6 +34,7 @@ from src.lib.logger import get_logger
 from src.lib.utils import AppError
 from src.triggers.cron import (
     add_cron_job,
+    has_cron_slot,
     parse_cron_expression,
     remove_cron_job,
     reserve_cron_slot,
@@ -121,8 +122,7 @@ async def create_workflow(
         await session.commit()
         await session.refresh(workflow)
 
-    has_cron_expr = bool((workflow.trigger_config or {}).get("cron_expression"))
-    if workflow.trigger_type == "cron" and workflow.is_active and has_cron_expr:
+    if workflow.has_active_schedule:
         await add_cron_job(workflow, slot_reserved=activating)
 
     logger.info(
@@ -276,8 +276,11 @@ async def update_workflow(
             and active
             and not (workflow.trigger_type == "cron" and workflow.is_active)
         )
+        slot_reserved = activating
         if activating:
             await reserve_cron_slot(session)
+        elif effective_trigger_type == "cron" and active:
+            slot_reserved = await has_cron_slot(session, workflow)
 
         if body.name is not None:
             workflow.name = body.name
@@ -316,9 +319,8 @@ async def update_workflow(
         await session.refresh(workflow)
 
     workflow_cache.invalidate(workflow.id)
-    has_cron_expr = bool((workflow.trigger_config or {}).get("cron_expression"))
-    if workflow.trigger_type == "cron" and workflow.is_active and has_cron_expr:
-        await add_cron_job(workflow, slot_reserved=activating)
+    if workflow.has_active_schedule:
+        await add_cron_job(workflow, slot_reserved=slot_reserved)
     else:
         await remove_cron_job(str(workflow.id))
 

@@ -49,6 +49,40 @@ async def reserve_cron_slot(session: AsyncSession) -> None:
         )
 
 
+async def has_cron_slot(session: AsyncSession, workflow: Workflow) -> bool:
+    """Use the startup ordering to distinguish reserved slots from overflow.
+
+    An active definition without an expression holds a database slot even
+    though it has no scheduler entry. Count its tenant's global slots and
+    check the same tenant-local prefix as startup in one database snapshot.
+    """
+    if not settings.tenant_rls_enabled:
+        return True
+    return bool(
+        await session.scalar(
+            text("""
+            SELECT EXISTS (
+                SELECT 1 FROM (
+                    SELECT id FROM public.workflows
+                    WHERE tenant_id = :tenant AND is_active AND trigger_type = 'cron'
+                    ORDER BY created_at, id
+                    LIMIT (
+                        SELECT count(*)
+                        FROM workflow_directory.cron_slots(:capacity) AS slots(owner_id)
+                        WHERE owner_id = :tenant
+                    )
+                ) AS admitted WHERE admitted.id = :workflow
+            )
+        """),
+            {
+                "tenant": workflow.tenant_id,
+                "workflow": workflow.id,
+                "capacity": settings.max_cron_workflows,
+            },
+        )
+    )
+
+
 async def load_cron_workflows(
     session: AsyncSession,
     limit: int | None = None,
@@ -356,9 +390,9 @@ async def _execute_cron_workflow(workflow_id: str, tenant_id: str) -> None:
             result = await session.execute(stmt)
             workflow = result.scalar_one_or_none()
 
-            if workflow is None or not workflow.is_active:
+            if workflow is None or not workflow.has_active_schedule:
                 logger.warning(
-                    "cron_workflow_not_found_or_inactive",
+                    "cron_schedule_no_longer_active",
                     workflow_id=workflow_id,
                 )
                 return
@@ -507,7 +541,7 @@ async def add_cron_job(workflow: Workflow, *, slot_reserved: bool = False) -> No
 
     Args:
         workflow: The cron Workflow instance.
-        slot_reserved: The activation passed the transactional database limit.
+        slot_reserved: The definition was admitted or owns an existing slot.
     """
     if _scheduler is None:
         return
@@ -517,14 +551,8 @@ async def add_cron_job(workflow: Workflow, *, slot_reserved: bool = False) -> No
         await remove_cron_job(str(workflow.id))
         return
 
-    # A retiring job can still be in memory after its DB slot is free.
-    # A committed admission wins. Only guard edits of pre-existing overflow.
-    if (
-        settings.tenant_rls_enabled
-        and not slot_reserved
-        and not _scheduler.get_job(f"cron_{workflow.id}")
-        and len(_scheduler.get_jobs()) >= settings.max_cron_workflows
-    ):
+    # Retiring entries can still be in memory. Capacity belongs to the DB.
+    if settings.tenant_rls_enabled and not slot_reserved:
         logger.error("cron_capacity_exceeded", capacity=settings.max_cron_workflows)
         return
 

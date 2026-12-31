@@ -275,6 +275,9 @@ async def test_restricted_entry_points(migrated_db, monkeypatch):
             await _check_schedule_replacement(
                 http, monkeypatch, sessions, current, foreign, keys[0].id, ids, extra
             )
+            retired_id, backfilled = await _check_schedule_backfill(
+                http, monkeypatch, current, foreign, ids, extra
+            )
         scheduler = await cron.start_scheduler()
         try:
             assert {job.args[1] for job in scheduler.get_jobs()} == {
@@ -290,6 +293,16 @@ async def test_restricted_entry_points(migrated_db, monkeypatch):
                     await bind_tenant(s, keys[1].id)
                     excess = await s.get(Workflow, uuid.UUID(ids[1]))
                     await cron.add_cron_job(excess)
+                async with AsyncClient(
+                    transport=ASGITransport(app=app), base_url="http://test"
+                ) as client:
+                    for target, owner in ((ids[1], current), (ids[0], foreign)):
+                        changed = await client.put(
+                            "/api/workflows/" + target,
+                            headers=owner,
+                            json={"description": "capacity check"},
+                        )
+                        assert changed.status_code == 200
                 assert [job.args[0] for job in scheduler.get_jobs()] == [ids[0]]
             finally:
                 await cron.stop_scheduler()
@@ -298,13 +311,15 @@ async def test_restricted_entry_points(migrated_db, monkeypatch):
         await cron._execute_cron_workflow(ids[0], str(keys[1].id))
         await cron._execute_cron_workflow(ids[0], str(keys[0].id))
         monkeypatch.setattr(settings, "async_execution_enabled", True)
-        assert await dispatch_workflow(ids[1], str(keys[1].id), {})
+        assert await dispatch_workflow(
+            ids[1], str(keys[1].id), cron.build_trigger_data()
+        )
         worker = create_worker(
             WorkerSettings, burst=True, handle_signals=False, cron_jobs=[]
         )
         try:
             await worker.async_run()
-            assert worker.jobs_complete == 1 and worker.jobs_failed == 0
+            assert worker.jobs_complete == 2 and worker.jobs_failed == 0
         finally:
             # arq passes this value to its own cleanup callback. Windows
             # has no SIGUSR1. No OS signal is sent or handler installed.
@@ -312,6 +327,16 @@ async def test_restricted_entry_points(migrated_db, monkeypatch):
                 if not hasattr(signal, "SIGUSR1"):
                     patch.setattr(signal, "SIGUSR1", signal.SIGTERM, raising=False)
                 await worker.close()
+        async with sessions() as s:
+            await bind_tenant(s, keys[1].id)
+            retired_runs = list(
+                await s.scalars(
+                    select(Execution.status).where(
+                        Execution.workflow_id == uuid.UUID(retired_id)
+                    )
+                )
+            )
+            assert (backfilled, retired_runs) == (True, [])
         for tenant, workflow_id in zip(keys, ids, strict=True):
             async with sessions() as s:
                 await bind_tenant(s, tenant.id)
@@ -424,5 +449,66 @@ async def _check_schedule_replacement(
                     assert (
                         await http.delete(old_path, headers=retiring_headers)
                     ).status_code == 200
+        finally:
+            await cron.stop_scheduler()
+
+
+async def _check_schedule_backfill(
+    http, monkeypatch, old_headers, headers, ids, schedule
+):
+    """Complete a reserved schedule while a retiring job is still in memory."""
+    from src.api import workflows
+    from src.triggers import cron
+
+    base = "/api/workflows"
+    schedule = {**schedule, "trigger_config": {"cron_expression": "1 1 29 2 *"}}
+
+    async def create(owner, config):
+        response = await http.post(base, headers=owner, json=config)
+        assert response.status_code == 201
+        return response.json()["id"]
+
+    with monkeypatch.context() as patch:
+        patch.setattr(settings, "max_cron_workflows", len(ids) + 2)
+        scheduler = await cron.start_scheduler()
+        try:
+            pending = await create(headers, {**schedule, "trigger_config": {}})
+            old = await create(old_headers, schedule)
+            retiring = scheduler.get_job(f"cron_{old}")
+            assert retiring and not scheduler.get_job(f"cron_{pending}")
+            replacements = []
+
+            async def before_removal(workflow_id):
+                assert workflow_id == old
+                replacements.append(await create(headers, schedule))
+                assert len(scheduler.get_jobs()) == settings.max_cron_workflows
+                response = await http.put(
+                    f"{base}/{pending}",
+                    headers=headers,
+                    json={"trigger_config": schedule["trigger_config"]},
+                )
+                assert response.status_code == 200
+                # A stale direct tick and a delayed queue delivery must both
+                # see that the retirement has already committed.
+                await retiring.func(*retiring.args)
+                with monkeypatch.context() as queued:
+                    queued.setattr(settings, "async_execution_enabled", True)
+                    await retiring.func(*retiring.args)
+                await cron.remove_cron_job(old)
+
+            with monkeypatch.context() as handoff:
+                handoff.setattr(workflows, "remove_cron_job", before_removal)
+                result = await http.put(
+                    f"{base}/{old}",
+                    headers=old_headers,
+                    json={"trigger_type": "manual"},
+                )
+                assert result.status_code == 200
+            actual = {job.args[0] for job in scheduler.get_jobs()}
+            for job_id in (pending, *replacements):
+                assert (
+                    await http.delete(f"{base}/{job_id}", headers=headers)
+                ).status_code == 200
+            return old, actual == {*ids, pending, *replacements}
         finally:
             await cron.stop_scheduler()

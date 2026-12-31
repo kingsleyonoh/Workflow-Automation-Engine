@@ -61,5 +61,13 @@ class Workflow(Base):
         Index("ix_workflows_webhook_path", "webhook_path"),
     )
 
+    @property
+    def has_active_schedule(self) -> bool:
+        return (
+            self.is_active
+            and self.trigger_type == "cron"
+            and bool((self.trigger_config or {}).get("cron_expression"))
+        )
+
     def __repr__(self) -> str:
         return f"<Workflow id={self.id} name={self.name!r}>"

@@ -276,7 +276,7 @@ async def execute_workflow(
     tenant_id: str,
     trigger_data: dict[str, Any],
     replayed_from: str | None = None,
-) -> str:
+) -> str | None:
     """Execute a full workflow DAG asynchronously inside the arq worker.
 
     Args:
@@ -287,7 +287,7 @@ async def execute_workflow(
         replayed_from: Optional UUID of original execution being replayed.
 
     Returns:
-        The created execution UUID string.
+        The created execution UUID, or None for a retired schedule tick.
     """
     from sqlalchemy import and_, select
 
@@ -316,6 +316,14 @@ async def execute_workflow(
         )
         result = await session.execute(stmt)
         workflow = result.scalar_one_or_none()
+        # A queued tick may outlive its schedule. Replays are explicit runs.
+        if (
+            replayed_from is None
+            and trigger_data.get("triggered_by") == "cron"
+            and (workflow is None or not workflow.has_active_schedule)
+        ):
+            logger.info("cron_schedule_no_longer_active", workflow_id=workflow_id)
+            return None
         if workflow is None or not workflow.is_active:
             raise AppError(
                 code="NOT_FOUND",

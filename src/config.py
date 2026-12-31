@@ -27,6 +27,7 @@ class Settings(BaseSettings):
     default_tenant_name: str = "Default"
 
     # Database
+    tenant_rls_enabled: bool = False
     database_url: str = "postgresql+asyncpg://postgres:devpass@localhost:5435/workflows"
     test_database_url: str = (
         "postgresql+asyncpg://postgres:devpass@localhost:5435/workflows_test"

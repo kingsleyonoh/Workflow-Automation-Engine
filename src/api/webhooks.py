@@ -122,13 +122,18 @@ async def receive_webhook(
 
     async with async_session_factory() as session:
         # Check cache first, fall back to DB lookup
-        cached = workflow_cache.get_by_webhook_path(webhook_path)
+        cached = (
+            None
+            if settings.tenant_rls_enabled
+            else workflow_cache.get_by_webhook_path(webhook_path)
+        )
         try:
             if cached is not None:
                 workflow = cached
             else:
                 workflow = await lookup_workflow_by_path(session, webhook_path)
-                workflow_cache.set(workflow)
+                if not settings.tenant_rls_enabled:
+                    workflow_cache.set(workflow)
         except AppError as exc:
             return JSONResponse(
                 status_code=exc.status_code,

@@ -26,6 +26,7 @@ from src.api.workflow_models import (
 )
 from src.db.models import Workflow
 from src.db.postgres import async_session_factory
+from src.db.tenant_scope import bind_tenant
 from src.engine.parser import parse_workflow_definition
 from src.lib.cache import workflow_cache
 from src.lib.logger import get_logger
@@ -106,6 +107,7 @@ async def create_workflow(
     )
 
     async with async_session_factory() as session:
+        await bind_tenant(session, tenant.id)
         session.add(workflow)
         await session.commit()
         await session.refresh(workflow)
@@ -177,6 +179,7 @@ async def list_workflows(
     stmt = stmt.limit(limit + 1)
 
     async with async_session_factory() as session:
+        await bind_tenant(session, tenant.id)
         result = await session.execute(stmt)
         rows = list(result.scalars().all())
 
@@ -214,6 +217,7 @@ async def get_workflow(
     tenant = request.state.tenant
 
     async with async_session_factory() as session:
+        await bind_tenant(session, tenant.id)
         workflow = await _get_tenant_workflow(session, workflow_id, tenant.id)
 
     return workflow_to_response(workflow)
@@ -244,6 +248,7 @@ async def update_workflow(
     tenant = request.state.tenant
 
     async with async_session_factory() as session:
+        await bind_tenant(session, tenant.id)
         workflow = await _get_tenant_workflow(session, workflow_id, tenant.id)
 
         effective_trigger_type = body.trigger_type or workflow.trigger_type
@@ -329,6 +334,7 @@ async def delete_workflow(
     tenant = request.state.tenant
 
     async with async_session_factory() as session:
+        await bind_tenant(session, tenant.id)
         workflow = await _get_tenant_workflow(session, workflow_id, tenant.id)
         await session.delete(workflow)
         await session.commit()

@@ -13,6 +13,7 @@ from sqlalchemy import case, func, select
 
 from src.db.models import Execution, StepExecution, WebhookDelivery, Workflow
 from src.db.postgres import async_session_factory
+from src.db.tenant_scope import bind_tenant
 from src.lib.logger import get_logger
 
 logger = get_logger(__name__)
@@ -39,6 +40,7 @@ async def get_execution_metrics(request: Request) -> dict[str, Any]:
     tenant_id: uuid.UUID = tenant.id
 
     async with async_session_factory() as session:
+        await bind_tenant(session, tenant.id)
         # Total + by_status + avg_duration
         status_stmt = (
             select(

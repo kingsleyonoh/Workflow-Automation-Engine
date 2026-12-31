@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config import settings
 from src.db.models import Workflow
+from src.db.tenant_scope import bind_tenant, directory_ids, verify_runtime
 from src.lib.logger import get_logger
 
 logger = get_logger(__name__)
@@ -46,7 +47,7 @@ async def load_cron_workflows(
                 Workflow.is_active.is_(True),
             )
         )
-        .limit(settings.max_cron_workflows)
+        .limit(settings.max_cron_workflows + int(settings.tenant_rls_enabled))
     )
     result = await session.execute(stmt)
     workflows = list(result.scalars().all())
@@ -322,7 +323,11 @@ async def _execute_cron_workflow(workflow_id: str, tenant_id: str) -> None:
     heartbeat_task: asyncio.Task[None] | None = None
     try:
         async with async_session_factory() as session:
-            stmt = select(Workflow).where(Workflow.id == uuid.UUID(workflow_id))
+            await bind_tenant(session, uuid.UUID(tenant_id))
+            stmt = select(Workflow).where(
+                Workflow.id == uuid.UUID(workflow_id),
+                Workflow.tenant_id == uuid.UUID(tenant_id),
+            )
             result = await session.execute(stmt)
             workflow = result.scalar_one_or_none()
 
@@ -394,8 +399,20 @@ async def start_scheduler() -> AsyncIOScheduler:
 
     scheduler = AsyncIOScheduler(timezone=settings.cron_timezone)
 
-    async with async_session_factory() as session:
-        workflows = await load_cron_workflows(session)
+    if settings.tenant_rls_enabled:
+        async with async_session_factory() as session:
+            await verify_runtime(session)
+            tenants = await directory_ids(session)
+        workflows: list[Workflow] = []
+        for tenant_id in tenants:
+            async with async_session_factory() as session:
+                await bind_tenant(session, tenant_id)
+                workflows.extend(await load_cron_workflows(session))
+        if len(workflows) > settings.max_cron_workflows:
+            raise RuntimeError("Cron capacity exceeded across tenants")
+    else:
+        async with async_session_factory() as session:
+            workflows = await load_cron_workflows(session)
 
     for wf in workflows:
         cron_expr = (wf.trigger_config or {}).get("cron_expression", "")

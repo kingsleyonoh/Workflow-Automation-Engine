@@ -9,11 +9,13 @@ import secrets
 import uuid
 
 import bcrypt
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.config import settings
 from src.db.models import Tenant
+from src.db.tenant_scope import bind_tenant, directory_ids
 from src.lib.logger import get_logger
 from src.lib.utils import AppError
 from src.tenants.models import TenantContext, TenantWithKey
@@ -64,12 +66,15 @@ async def register_tenant(
     Returns:
         TenantWithKey with the full API key for one-time display.
     """
+    new_id = uuid.uuid4()
+    await bind_tenant(session, new_id)
     for attempt in range(MAX_KEY_GENERATION_ATTEMPTS):
         api_key = _generate_api_key()
         api_key_hash = await _hash_api_key(api_key)
         api_key_prefix = api_key[:API_KEY_LOOKUP_PREFIX_LENGTH]
 
         tenant = Tenant(
+            id=new_id,
             name=name,
             api_key_hash=api_key_hash,
             api_key_prefix=api_key_prefix,
@@ -201,6 +206,17 @@ async def validate_api_key(
 
     prefix = api_key[:API_KEY_LOOKUP_PREFIX_LENGTH]
 
+    if settings.tenant_rls_enabled:
+        tenant_id = await session.scalar(
+            text("SELECT workflow_directory.by_prefix(:prefix)"), {"prefix": prefix}
+        )
+        if tenant_id is None:
+            raise AppError(
+                code="INVALID_API_KEY",
+                message="Invalid or missing API key.",
+                status_code=401,
+            )
+        await bind_tenant(session, tenant_id)
     stmt = select(Tenant).where(Tenant.api_key_prefix == prefix)
     result = await session.execute(stmt)
     tenant = result.scalar_one_or_none()
@@ -246,6 +262,8 @@ async def check_tenants_exist(session: AsyncSession) -> bool:
     Returns:
         True if at least one tenant exists, False otherwise.
     """
+    if settings.tenant_rls_enabled:
+        return bool(await directory_ids(session))
     stmt = select(func.count()).select_from(Tenant)
     result = await session.execute(stmt)
     count = result.scalar_one()

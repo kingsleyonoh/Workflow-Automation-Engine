@@ -27,6 +27,9 @@ engine = create_async_engine(
     pool_recycle=1800,
 )
 
+if engine.url.username == "workflow_runtime" and not settings.tenant_rls_enabled:
+    raise RuntimeError("workflow_runtime requires TENANT_RLS_ENABLED=true")
+
 async_session_factory = async_sessionmaker(
     bind=engine,
     class_=AsyncSession,

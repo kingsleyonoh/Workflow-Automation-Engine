@@ -35,6 +35,7 @@ from src.api.execution_models import (
 from src.config import settings
 from src.db.models import Execution, ExecutionLog
 from src.db.postgres import async_session_factory
+from src.db.tenant_scope import bind_tenant
 from src.engine.orchestrator import publish_execution_event, start_execution
 from src.engine.state import transition_execution, transition_step
 from src.lib.logger import get_logger
@@ -66,6 +67,7 @@ async def manual_execute(
     tenant = request.state.tenant
 
     async with async_session_factory() as session:
+        await bind_tenant(session, tenant.id)
         workflow = await get_tenant_workflow(session, workflow_id, tenant.id)
         validate_workflow_active(workflow)
 
@@ -154,6 +156,7 @@ async def list_executions(
     stmt = stmt.limit(limit + 1)
 
     async with async_session_factory() as session:
+        await bind_tenant(session, tenant.id)
         result = await session.execute(stmt)
         rows = list(result.scalars().all())
 
@@ -188,6 +191,7 @@ async def get_execution(
     tenant = request.state.tenant
 
     async with async_session_factory() as session:
+        await bind_tenant(session, tenant.id)
         stmt = (
             select(Execution)
             .where(
@@ -231,6 +235,7 @@ async def cancel_execution(
     tenant = request.state.tenant
 
     async with async_session_factory() as session:
+        await bind_tenant(session, tenant.id)
         # Load execution with step executions
         stmt = (
             select(Execution)
@@ -303,6 +308,7 @@ async def replay_execution_endpoint(
     tenant = request.state.tenant
 
     async with async_session_factory() as session:
+        await bind_tenant(session, tenant.id)
         new_execution = await replay_execution(
             session=session,
             execution_id=execution_id,
@@ -343,6 +349,7 @@ async def get_execution_logs(
     tenant = request.state.tenant
 
     async with async_session_factory() as session:
+        await bind_tenant(session, tenant.id)
         # Verify execution exists and belongs to tenant
         ex_stmt = select(Execution).where(
             and_(
@@ -404,6 +411,7 @@ async def stream_execution(
 
     # Verify execution exists and belongs to tenant
     async with async_session_factory() as session:
+        await bind_tenant(session, tenant.id)
         stmt = select(Execution).where(
             and_(
                 Execution.id == execution_id,

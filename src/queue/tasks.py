@@ -16,6 +16,7 @@ from arq import ArqRedis, create_pool
 from arq.connections import RedisSettings
 
 from src.config import settings
+from src.db.tenant_scope import bind_tenant
 from src.engine.models import StepType
 from src.lib.logger import get_logger
 from src.lib.utils import AppError
@@ -117,6 +118,7 @@ async def execute_step(
     tenant_uuid = uuid.UUID(tenant_id)
 
     async with session_factory() as session:
+        await bind_tenant(session, tenant_uuid)
         # Look up step execution (strictly tenant- and execution-scoped)
         stmt = select(StepExecution).where(
             and_(
@@ -305,6 +307,7 @@ async def execute_workflow(
     replay_uuid = uuid.UUID(replayed_from) if replayed_from else None
 
     async with session_factory() as session:
+        await bind_tenant(session, tenant_uuid)
         stmt = select(Workflow).where(
             and_(
                 Workflow.id == wf_uuid,

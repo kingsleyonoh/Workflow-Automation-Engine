@@ -57,6 +57,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         try:
             await start_scheduler()
         except Exception:
+            if settings.tenant_rls_enabled:
+                raise
             logger.warning("cron_scheduler_startup_failed", exc_info=True)
 
     yield

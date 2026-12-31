@@ -11,11 +11,12 @@ import time
 import uuid
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config import settings
 from src.db.models import WebhookDelivery, Workflow
+from src.db.tenant_scope import bind_tenant
 from src.lib.logger import get_logger
 from src.lib.utils import AppError
 
@@ -38,6 +39,15 @@ async def lookup_workflow_by_path(
     Raises:
         AppError: NOT_FOUND (404) if no workflow matches.
     """
+    if settings.tenant_rls_enabled:
+        tenant_id = await session.scalar(
+            text("SELECT workflow_directory.by_path(:path)"), {"path": webhook_path}
+        )
+        if tenant_id is None:
+            raise AppError(
+                code="NOT_FOUND", message="Webhook path not found.", status_code=404
+            )
+        await bind_tenant(session, tenant_id)
     stmt = select(Workflow).where(Workflow.webhook_path == webhook_path)
     result = await session.execute(stmt)
     workflow = result.scalar_one_or_none()

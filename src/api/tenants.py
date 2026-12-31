@@ -9,6 +9,7 @@ from fastapi import APIRouter, Request
 
 from src.config import settings
 from src.db.postgres import async_session_factory
+from src.db.tenant_scope import bind_tenant
 from src.lib.logger import get_logger
 from src.lib.utils import AppError
 from src.tenants.models import TenantCreate, TenantResponse, TenantWithKey
@@ -75,6 +76,7 @@ async def get_current_tenant(request: Request) -> TenantResponse:
     from src.db.models import Tenant
 
     async with async_session_factory() as session:
+        await bind_tenant(session, tenant_ctx.id)
         stmt = select(Tenant).where(Tenant.id == tenant_ctx.id)
         result = await session.execute(stmt)
         tenant = result.scalar_one()
@@ -96,6 +98,7 @@ async def rotate_current_tenant_key(request: Request) -> TenantWithKey:
     tenant_ctx = request.state.tenant
 
     async with async_session_factory() as session:
+        await bind_tenant(session, tenant_ctx.id)
         rotated = await rotate_tenant_api_key(
             tenant_id=tenant_ctx.id,
             session=session,

@@ -50,6 +50,11 @@ async def on_startup(ctx: dict[str, Any]) -> None:
     configure_logging()
     logger.info("worker_startup", concurrency=settings.arq_concurrency)
 
+    if settings.tenant_rls_enabled:
+        from src.db.tenant_scope import verify_runtime
+
+        async with async_session_factory() as session:
+            await verify_runtime(session)
     ctx["db_session_factory"] = async_session_factory
     ctx["redis"] = get_redis()
 

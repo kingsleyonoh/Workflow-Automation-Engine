@@ -26,11 +26,11 @@ _TENANT_ID_TABLES = [
 
 
 def upgrade() -> None:
-    # Create app_user role if it does not exist (used by the application)
+    # Legacy grant target only. Fresh installs must not create a shared login.
     op.execute(
         "DO $$ BEGIN "
         "IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'app_user') "
-        "THEN CREATE ROLE app_user LOGIN PASSWORD 'app_user_pass'; "
+        "THEN CREATE ROLE app_user NOLOGIN; "
         "END IF; END $$"
     )
     op.execute("GRANT ALL ON ALL TABLES IN SCHEMA public TO app_user")

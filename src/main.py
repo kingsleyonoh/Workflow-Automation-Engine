@@ -16,6 +16,7 @@ from src.api.executions import router as executions_router
 from src.api.health import router as health_router
 from src.api.metrics import router as metrics_router
 from src.api.middleware.auth import AuthMiddleware
+from src.api.middleware.body_limit import BodySizeLimitMiddleware
 from src.api.middleware.errors import (
     app_error_handler,
     http_exception_handler,
@@ -78,14 +79,20 @@ app = FastAPI(
 )
 
 # Starlette middleware runs LIFO (last registered wraps outermost).
-# Request flow: CORSMiddleware -> RateLimitMiddleware -> AuthMiddleware -> Router.
-# This ensures unauthenticated floods are rate-limited BEFORE hitting Postgres/bcrypt
-# and CORS headers are attached even on 401/429 responses.
+# Request flow:
+#   CORSMiddleware -> RateLimitMiddleware -> BodySizeLimitMiddleware
+#   -> AuthMiddleware -> Router.
+# This ensures unauthenticated floods are rate-limited and oversized
+# payloads are rejected BEFORE hitting Postgres/bcrypt, and CORS headers
+# are attached even on 401/413/429 responses.
 
-# 1. Innermost: Auth middleware — validates X-API-Key header on protected paths
+# 1. Innermost: Auth middleware — validates X-API-Key or Bearer token
 app.add_middleware(AuthMiddleware)
 
-# 2. Middle: Rate limiting — Redis sliding window counter, bounded per-route keys
+# 2. Body size limit — enforces MAX_PAYLOAD_SIZE across all endpoints
+app.add_middleware(BodySizeLimitMiddleware)
+
+# 3. Middle: Rate limiting — Redis sliding window counter, bounded per-route keys
 app.add_middleware(RateLimitMiddleware)
 
 # 3. Outermost: CORS — permissive in development, restrict in production

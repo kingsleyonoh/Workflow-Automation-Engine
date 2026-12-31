@@ -92,9 +92,9 @@ class WorkerSettings:
         prune_execution_logs,
         prune_webhook_deliveries,
     )
-    from src.queue.tasks import execute_step
+    from src.queue.tasks import execute_step, execute_workflow
 
-    functions = [execute_step]
+    functions = [execute_step, execute_workflow]
     cron_jobs = [
         cron(cleanup_stale_executions, minute=0),
         cron(prune_execution_logs, hour=2, minute=0),

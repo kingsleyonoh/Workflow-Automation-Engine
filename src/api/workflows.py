@@ -8,6 +8,7 @@ DELETE /api/workflows/:id — delete workflow
 """
 
 import uuid
+from typing import Any
 
 from fastapi import APIRouter, Query, Request
 from sqlalchemy import and_, select
@@ -29,10 +30,37 @@ from src.engine.parser import parse_workflow_definition
 from src.lib.cache import workflow_cache
 from src.lib.logger import get_logger
 from src.lib.utils import AppError
+from src.triggers.cron import add_cron_job, parse_cron_expression, remove_cron_job
 
 logger = get_logger(__name__)
 
 router = APIRouter(prefix="/api/workflows", tags=["workflows"])
+
+
+def _validate_cron_trigger_config(
+    trigger_type: str,
+    trigger_config: dict[str, Any] | None,
+) -> None:
+    """Validate cron_expression when provided on a cron-triggered workflow."""
+    if trigger_type != "cron" or not trigger_config:
+        return
+    if "cron_expression" not in trigger_config:
+        return
+    raw_expr = trigger_config.get("cron_expression")
+    if not isinstance(raw_expr, str) or not raw_expr.strip():
+        raise AppError(
+            code="INVALID_CRON_EXPRESSION",
+            message="cron_expression must be a non-empty 5-field cron string.",
+            status_code=400,
+        )
+    try:
+        parse_cron_expression(raw_expr)
+    except ValueError as exc:
+        raise AppError(
+            code="INVALID_CRON_EXPRESSION",
+            message=str(exc),
+            status_code=400,
+        ) from exc
 
 
 @router.post("", response_model=WorkflowResponse, status_code=201)
@@ -61,6 +89,7 @@ async def create_workflow(
             "steps": body.steps,
         }
     )
+    _validate_cron_trigger_config(body.trigger_type, body.trigger_config)
 
     webhook_path = generate_webhook_path() if body.trigger_type == "webhook" else None
 
@@ -80,6 +109,10 @@ async def create_workflow(
         session.add(workflow)
         await session.commit()
         await session.refresh(workflow)
+
+    has_cron_expr = bool((workflow.trigger_config or {}).get("cron_expression"))
+    if workflow.trigger_type == "cron" and workflow.is_active and has_cron_expr:
+        await add_cron_job(workflow)
 
     logger.info(
         "workflow_created",
@@ -213,6 +246,14 @@ async def update_workflow(
     async with async_session_factory() as session:
         workflow = await _get_tenant_workflow(session, workflow_id, tenant.id)
 
+        effective_trigger_type = body.trigger_type or workflow.trigger_type
+        effective_trigger_config = (
+            body.trigger_config
+            if body.trigger_config is not None
+            else workflow.trigger_config
+        )
+        _validate_cron_trigger_config(effective_trigger_type, effective_trigger_config)
+
         if body.name is not None:
             workflow.name = body.name
 
@@ -229,7 +270,7 @@ async def update_workflow(
             parse_workflow_definition(
                 {
                     "name": workflow.name,
-                    "trigger_type": (body.trigger_type or workflow.trigger_type),
+                    "trigger_type": effective_trigger_type,
                     "steps": body.steps,
                 }
             )
@@ -250,6 +291,11 @@ async def update_workflow(
         await session.refresh(workflow)
 
     workflow_cache.invalidate(workflow.id)
+    has_cron_expr = bool((workflow.trigger_config or {}).get("cron_expression"))
+    if workflow.trigger_type == "cron" and workflow.is_active and has_cron_expr:
+        await add_cron_job(workflow)
+    else:
+        await remove_cron_job(str(workflow.id))
 
     logger.info(
         "workflow_updated",
@@ -288,6 +334,7 @@ async def delete_workflow(
         await session.commit()
 
     workflow_cache.invalidate(workflow_id)
+    await remove_cron_job(str(workflow_id))
 
     logger.info(
         "workflow_deleted",

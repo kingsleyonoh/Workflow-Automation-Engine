@@ -120,7 +120,7 @@ verify_deployment() {
     # Wait for the app to be healthy
     local retries=20
     while [ $retries -gt 0 ]; do
-        if docker compose -f "${COMPOSE_FILE}" exec -T app wget -q --spider http://localhost:8000/api/health 2>/dev/null; then
+        if docker compose -f "${COMPOSE_FILE}" exec -T app wget -q -O /dev/null http://localhost:8000/api/health 2>/dev/null; then
             break
         fi
         log "Waiting for app health check... (${retries} retries left)"

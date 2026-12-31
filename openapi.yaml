@@ -15,16 +15,20 @@ servers:
     description: Production (DigitalOcean VPS)
 security:
   - ApiKeyAuth: []
+  - BearerAuth: []
 components:
   securitySchemes:
     ApiKeyAuth:
       type: apiKey
       in: header
       name: X-API-Key
+    BearerAuth:
+      type: http
+      scheme: bearer
     WebhookSignature:
       type: apiKey
       in: header
-      name: X-Webhook-Signature
+      name: X-Hub-Signature-256
 paths:
   /api/tenants/register:
     post:
@@ -35,6 +39,10 @@ paths:
   /api/tenants/me:
     get:
       summary: Get current tenant profile
+      tags: [tenants]
+  /api/tenants/me/rotate-key:
+    post:
+      summary: Rotate current tenant API key (returns new key once)
       tags: [tenants]
   /api/workflows:
     get:

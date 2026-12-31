@@ -6,6 +6,7 @@ validation when redirects are explicitly enabled) and streaming response
 size limits. Raises step errors on non-2xx responses and transport failures.
 """
 
+import math
 import time
 from typing import Any
 from urllib.parse import urljoin, urlparse, urlunparse
@@ -35,12 +36,19 @@ SENSITIVE_REDIRECT_HEADERS = frozenset(
 
 
 def _strip_url_query(url: str) -> str:
-    """Remove query string and fragment from a URL before logging or errors."""
+    """Remove userinfo, query string, and fragment before logging or errors."""
     try:
         parsed = urlparse(url)
-        return urlunparse((parsed.scheme, parsed.netloc, parsed.path, "", "", ""))
+        safe_netloc = parsed.netloc.rsplit("@", 1)[-1]
+        return urlunparse((parsed.scheme, safe_netloc, parsed.path, "", "", ""))
     except Exception:
-        return url.split("?", 1)[0]
+        base = url.split("?", 1)[0].split("#", 1)[0]
+        if "://" in base:
+            scheme, rest = base.split("://", 1)
+            authority, sep, path = rest.partition("/")
+            authority = authority.rsplit("@", 1)[-1]
+            return f"{scheme}://{authority}{sep}{path}"
+        return base
 
 
 def _same_origin(url_a: str, url_b: str) -> bool:
@@ -139,7 +147,10 @@ class HttpExecutor(BaseStepExecutor):
             )
 
         raw_method = config.get("method", "GET")
-        if not isinstance(raw_method, str) or raw_method.upper() not in ALLOWED_HTTP_METHODS:
+        if (
+            not isinstance(raw_method, str)
+            or raw_method.upper() not in ALLOWED_HTTP_METHODS
+        ):
             raise AppError(
                 code="STEP_CONFIG_ERROR",
                 message=f"Unsupported HTTP method '{raw_method}'.",
@@ -151,12 +162,17 @@ class HttpExecutor(BaseStepExecutor):
         if (
             isinstance(timeout_seconds, bool)
             or not isinstance(timeout_seconds, (int, float))
+            or math.isnan(timeout_seconds)
+            or math.isinf(timeout_seconds)
             or timeout_seconds <= 0
             or timeout_seconds > MAX_HTTP_STEP_TIMEOUT
         ):
             raise AppError(
                 code="STEP_CONFIG_ERROR",
-                message=f"timeout_seconds must be between 0 and {MAX_HTTP_STEP_TIMEOUT}.",
+                message=(
+                    f"timeout_seconds must be between 0 and "
+                    f"{MAX_HTTP_STEP_TIMEOUT}."
+                ),
                 status_code=400,
             )
 
@@ -257,15 +273,23 @@ class HttpExecutor(BaseStepExecutor):
         except AppError:
             raise
         except httpx.TimeoutException as exc:
+            safe_error_url = _strip_url_query(current_url)
             raise AppError(
                 code="HTTP_STEP_TIMEOUT",
-                message=f"HTTP request timed out after {timeout_seconds}s: {exc}",
+                message=(
+                    f"HTTP {method} {safe_error_url} timed out after "
+                    f"{timeout_seconds}s."
+                ),
                 status_code=504,
             ) from exc
         except httpx.HTTPError as exc:
+            safe_error_url = _strip_url_query(current_url)
             raise AppError(
                 code="HTTP_STEP_ERROR",
-                message=f"HTTP request failed: {exc}",
+                message=(
+                    f"HTTP {method} {safe_error_url} failed "
+                    f"({type(exc).__name__})."
+                ),
                 status_code=502,
             ) from exc
 

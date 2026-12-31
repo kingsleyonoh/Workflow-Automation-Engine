@@ -500,13 +500,14 @@ async def stop_scheduler() -> None:
         _scheduler = None
 
 
-async def add_cron_job(workflow: Workflow) -> None:
+async def add_cron_job(workflow: Workflow, *, slot_reserved: bool = False) -> None:
     """Add or update a cron job for a workflow.
 
     Called when a cron workflow is created or updated.
 
     Args:
         workflow: The cron Workflow instance.
+        slot_reserved: The activation passed the transactional database limit.
     """
     if _scheduler is None:
         return
@@ -516,8 +517,11 @@ async def add_cron_job(workflow: Workflow) -> None:
         await remove_cron_job(str(workflow.id))
         return
 
+    # A retiring job can still be in memory after its DB slot is free.
+    # A committed admission wins. Only guard edits of pre-existing overflow.
     if (
         settings.tenant_rls_enabled
+        and not slot_reserved
         and not _scheduler.get_job(f"cron_{workflow.id}")
         and len(_scheduler.get_jobs()) >= settings.max_cron_workflows
     ):

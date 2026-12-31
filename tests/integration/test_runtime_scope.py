@@ -272,6 +272,9 @@ async def test_restricted_entry_points(migrated_db, monkeypatch):
                     ).status_code == 200
             finally:
                 await racing.dispose()
+            await _check_schedule_replacement(
+                http, monkeypatch, sessions, current, foreign, keys[0].id, ids, extra
+            )
         scheduler = await cron.start_scheduler()
         try:
             assert {job.args[1] for job in scheduler.get_jobs()} == {
@@ -335,3 +338,91 @@ async def test_restricted_entry_points(migrated_db, monkeypatch):
     finally:
         await close_redis()
         await engine.dispose()
+
+
+async def _check_schedule_replacement(
+    http, monkeypatch, sessions, retiring_headers, new_headers, tenant_id, ids, schedule
+):
+    """Delay scheduler removal until a replacement has committed at capacity."""
+    from src.api import workflows
+    from src.db.models import Execution
+    from src.db.tenant_scope import bind_tenant
+    from src.triggers import cron
+
+    base = "/api/workflows"
+    schedule = {**schedule, "trigger_config": {"cron_expression": "1 1 29 2 *"}}
+    with monkeypatch.context() as patch:
+        patch.setattr(settings, "max_cron_workflows", len(ids) + 1)
+        scheduler = await cron.start_scheduler()
+        try:
+            for deleting in (False, True):
+                old = await http.post(base, headers=retiring_headers, json=schedule)
+                assert old.status_code == 201
+                old_id = old.json()["id"]
+                old_path = f"{base}/{old_id}"
+                assert scheduler.get_job(f"cron_{old_id}")
+                if deleting:
+                    inactive = await http.post(
+                        base, headers=new_headers, json={**schedule, "is_active": False}
+                    )
+                    assert inactive.status_code == 201
+                    pending_path = f"{base}/{inactive.json()['id']}"
+                reached = asyncio.Event()
+                resume = asyncio.Event()
+
+                async def delay_removal(workflow_id):
+                    if workflow_id == old_id:
+                        reached.set()
+                        await resume.wait()
+                    await cron.remove_cron_job(workflow_id)
+
+                with monkeypatch.context() as racing:
+                    racing.setattr(workflows, "remove_cron_job", delay_removal)
+                    retire = asyncio.create_task(
+                        http.delete(old_path, headers=retiring_headers)
+                        if deleting
+                        else http.put(
+                            old_path,
+                            headers=retiring_headers,
+                            json={"is_active": False},
+                        )
+                    )
+                    try:
+                        await asyncio.wait_for(reached.wait(), timeout=10)
+                        if deleting:
+                            new = await http.put(
+                                pending_path,
+                                headers=new_headers,
+                                json={"is_active": True},
+                            )
+                            assert new.status_code == 200
+                        else:
+                            new = await http.post(
+                                base, headers=new_headers, json=schedule
+                            )
+                            assert new.status_code == 201
+                    finally:
+                        resume.set()
+                        assert (await retire).status_code == 200
+
+                new_id = new.json()["id"]
+                assert {job.args[0] for job in scheduler.get_jobs()} == {*ids, new_id}
+                job = scheduler.get_job(f"cron_{new_id}")
+                await job.func(*job.args)
+                async with sessions() as session:
+                    await bind_tenant(session, tenant_id)
+                    statuses = await session.scalars(
+                        select(Execution.status).where(
+                            Execution.workflow_id == uuid.UUID(new_id)
+                        )
+                    )
+                    assert list(statuses) == ["completed"]
+                assert (
+                    await http.delete(f"{base}/{new_id}", headers=new_headers)
+                ).status_code == 200
+                if not deleting:
+                    assert (
+                        await http.delete(old_path, headers=retiring_headers)
+                    ).status_code == 200
+        finally:
+            await cron.stop_scheduler()

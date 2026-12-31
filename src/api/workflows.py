@@ -114,7 +114,8 @@ async def create_workflow(
 
     async with async_session_factory() as session:
         await bind_tenant(session, tenant.id)
-        if workflow.trigger_type == "cron" and workflow.is_active:
+        activating = workflow.trigger_type == "cron" and workflow.is_active
+        if activating:
             await reserve_cron_slot(session)
         session.add(workflow)
         await session.commit()
@@ -122,7 +123,7 @@ async def create_workflow(
 
     has_cron_expr = bool((workflow.trigger_config or {}).get("cron_expression"))
     if workflow.trigger_type == "cron" and workflow.is_active and has_cron_expr:
-        await add_cron_job(workflow)
+        await add_cron_job(workflow, slot_reserved=activating)
 
     logger.info(
         "workflow_created",
@@ -270,11 +271,12 @@ async def update_workflow(
         _validate_cron_trigger_config(effective_trigger_type, effective_trigger_config)
 
         active = workflow.is_active if body.is_active is None else body.is_active
-        if (
+        activating = (
             effective_trigger_type == "cron"
             and active
             and not (workflow.trigger_type == "cron" and workflow.is_active)
-        ):
+        )
+        if activating:
             await reserve_cron_slot(session)
 
         if body.name is not None:
@@ -316,7 +318,7 @@ async def update_workflow(
     workflow_cache.invalidate(workflow.id)
     has_cron_expr = bool((workflow.trigger_config or {}).get("cron_expression"))
     if workflow.trigger_type == "cron" and workflow.is_active and has_cron_expr:
-        await add_cron_job(workflow)
+        await add_cron_job(workflow, slot_reserved=activating)
     else:
         await remove_cron_job(str(workflow.id))
 
